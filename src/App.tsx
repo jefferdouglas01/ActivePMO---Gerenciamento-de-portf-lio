@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { Layers } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { AppShell, type NavModule } from './components/layout/SidebarAndHeader';
 import { ExecutiveDashboard } from './components/modules/ExecutiveDashboard';
@@ -18,7 +19,13 @@ import {
 import { WeeklyReportModule } from './components/modules/WeeklyReportModule';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { ToastContainer, type ToastMessage } from './components/ui/ToastAndModal';
-import { apiFetch, setActiveEnvironment, setInMemoryAuthToken } from './lib/api';
+import {
+  ApiError,
+  apiFetch,
+  checkBackendHealth,
+  setActiveEnvironment,
+  setInMemoryAuthToken,
+} from './lib/api';
 import { LanguageProvider, useLanguage } from './lib/i18n';
 import type {
   AppEnvironment,
@@ -33,6 +40,7 @@ function AppContent() {
   const [env, setEnv] = useState<AppEnvironment>('TEST');
   const [hasOrganizations, setHasOrganizations] = useState(true);
   const [booting, setBooting] = useState(true);
+  const [serviceError, setServiceError] = useState<string | null>(null);
 
   const [user, setUser] = useState<UserAccount | null>(null);
   const [organization, setOrganization] = useState<Organization | null>(null);
@@ -79,18 +87,20 @@ function AppContent() {
     return data;
   }, []);
 
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
+  const initializeServices = useCallback(
+    async (targetEnv: AppEnvironment = env) => {
+      setBooting(true);
+      setServiceError(null);
       try {
+        await checkBackendHealth(targetEnv);
+
         const session = await apiFetch<{
           authenticated: boolean;
           env: AppEnvironment;
           user: UserAccount | null;
           organization: Organization | null;
-        }>('/api/auth/session');
+        }>('/api/auth/session', { envOverride: targetEnv });
 
-        if (!mounted) return;
         if (session.authenticated && session.user && session.organization) {
           setEnv(session.env);
           setActiveEnvironment(session.env);
@@ -102,32 +112,47 @@ function AppContent() {
           await loadPortfolio(session.env);
         } else {
           const status = await apiFetch<{ env: AppEnvironment; hasOrganizations: boolean }>(
-            `/api/env-status?env=${env}`,
-            { envOverride: env },
+            `/api/env-status?env=${targetEnv}`,
+            { envOverride: targetEnv },
           );
-          if (mounted) setHasOrganizations(status.hasOrganizations);
+          setHasOrganizations(Boolean(status.hasOrganizations));
         }
-      } catch {
-        // Ignora erro inicial e exibe tela de autenticação
+      } catch (err) {
+        console.error('[ActivePMO Initialization Error]', err);
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : tr(
+                'Não foi possível conectar aos serviços da aplicação. Verifique a conexão com o servidor e o banco de dados.',
+                'Unable to connect to application services. Check server and database connectivity.',
+              );
+        setServiceError(message);
       } finally {
-        if (mounted) setBooting(false);
+        setBooting(false);
       }
-    })();
-    return () => {
-      mounted = false;
-    };
+    },
+    [env, loadPortfolio, tr],
+  );
+
+  useEffect(() => {
+    void initializeServices('TEST');
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChangeEnv = async (nextEnv: AppEnvironment) => {
     setEnv(nextEnv);
     setActiveEnvironment(nextEnv);
+    setServiceError(null);
     try {
       const status = await apiFetch<{ hasOrganizations: boolean }>(`/api/env-status?env=${nextEnv}`, {
         envOverride: nextEnv,
       });
-      setHasOrganizations(status.hasOrganizations);
-    } catch {
+      setHasOrganizations(Boolean(status.hasOrganizations));
+    } catch (err) {
+      console.error('[ActivePMO Env Switch Error]', nextEnv, err);
       setHasOrganizations(false);
+      if (err instanceof ApiError && (err.code === 'SERVICE_UNAVAILABLE' || err.code === 'NETWORK_UNAVAILABLE')) {
+        setServiceError(err.message);
+      }
     }
   };
 
@@ -137,6 +162,17 @@ function AppContent() {
     user: UserAccount;
     organization: Organization;
   }) => {
+    if (!res || !res.user || !res.organization || !res.token) {
+      const invalidMsg = tr(
+        'Resposta de autenticação inválida recebida do servidor.',
+        'Invalid authentication response received from server.',
+      );
+      console.error('[ActivePMO Auth Payload Error]', res);
+      setServiceError(invalidMsg);
+      throw new Error(invalidMsg);
+    }
+
+    setServiceError(null);
     setEnv(res.env);
     setActiveEnvironment(res.env);
     setInMemoryAuthToken(res.token);
@@ -155,7 +191,22 @@ function AppContent() {
     setShowOnboarding(
       res.user.role === 'ADMINISTRATIVO' && !res.organization.onboardingCompleted,
     );
-    await loadPortfolio(res.env);
+    try {
+      await loadPortfolio(res.env);
+    } catch (err) {
+      console.error('[ActivePMO Portfolio Load Error]', err);
+      setInMemoryAuthToken(null);
+      setUser(null);
+      setOrganization(null);
+      setSnapshot(null);
+      notify(
+        'error',
+        err instanceof Error
+          ? err.message
+          : tr('Falha ao carregar dados do portfólio após login.', 'Failed to load portfolio after login.'),
+      );
+      throw err;
+    }
   };
 
   const handleLogout = async () => {
@@ -189,9 +240,23 @@ function AppContent() {
 
   if (booting) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
-        <div className="text-sm text-slate-600 dark:text-slate-300 font-medium">
-          {tr('Carregando plataforma ActivePMO...', 'Loading ActivePMO platform...')}
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="max-w-sm w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-8 text-center space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-xl bg-[#0F2942] text-white flex items-center justify-center">
+            <Layers className="w-6 h-6" />
+          </div>
+          <div>
+            <div className="font-display text-lg font-bold text-[#0F2942] dark:text-white">ActivePMO</div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {tr(
+                'Inicializando serviços, autenticação e conexão com a base de dados...',
+                'Initializing services, authentication, and database connection...',
+              )}
+            </p>
+          </div>
+          <div className="flex justify-center pt-1">
+            <div className="w-6 h-6 rounded-full border-2 border-slate-200 dark:border-slate-700 border-t-[#0F2942] dark:border-t-sky-400 animate-spin" />
+          </div>
         </div>
       </div>
     );
@@ -206,6 +271,8 @@ function AppContent() {
           hasOrganizations={hasOrganizations}
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
+          serviceError={serviceError}
+          onRetryConnection={() => initializeServices(env)}
           onAuthenticated={handleAuthenticated}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />

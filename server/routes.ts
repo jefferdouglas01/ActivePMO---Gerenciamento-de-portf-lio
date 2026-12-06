@@ -309,6 +309,41 @@ export function createApiRouter(): Router {
   const router = express.Router();
   router.use(verifyCsrf);
 
+  // Healthcheck público para diagnóstico de conexão e banco SQLite
+  router.get('/health', (req: Request, res: Response) => {
+    const env = getEnvFromRequest(req);
+    try {
+      const db = getDb(env);
+      const row = db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
+      if (!row || row.ok !== 1) {
+        res.status(503).json({
+          ok: false,
+          service: 'activepmo-api',
+          database: 'unavailable',
+          env,
+          message: 'Banco de dados SQLite não respondeu corretamente.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        service: 'activepmo-api',
+        database: 'connected',
+        env,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[ActivePMO Healthcheck Error]', err);
+      res.status(503).json({
+        ok: false,
+        service: 'activepmo-api',
+        database: 'error',
+        env,
+        message: err instanceof Error ? err.message : 'Falha ao conectar ao banco de dados.',
+      });
+    }
+  });
+
   // Ambiente info / status inicial (sem vazar dados privados)
   router.get('/env-status', (req: Request, res: Response) => {
     const env = getEnvFromRequest(req);

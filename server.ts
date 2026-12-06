@@ -10,6 +10,35 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   app.set('trust proxy', 1);
+
+  const rawAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      const allowAll = rawAllowedOrigins.length === 0 || rawAllowedOrigins.includes('*');
+      const isAllowed = allowAll || rawAllowedOrigins.includes(origin);
+      if (isAllowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Requested-With, X-App-Env',
+        );
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '5mb' }));
 
   app.use('/api', createApiRouter());

@@ -1,6 +1,17 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Building2, KeyRound, Sun, Moon, Globe, ArrowRight, Layers } from 'lucide-react';
-import { apiFetch, setActiveEnvironment, setInMemoryAuthToken } from '../../lib/api';
+import {
+  ShieldCheck,
+  Building2,
+  KeyRound,
+  Sun,
+  Moon,
+  Globe,
+  ArrowRight,
+  Layers,
+  AlertTriangle,
+  RefreshCw,
+} from 'lucide-react';
+import { apiFetch, getConfiguredApiBaseUrl, setActiveEnvironment, setInMemoryAuthToken } from '../../lib/api';
 import { useLanguage } from '../../lib/i18n';
 import type { AppEnvironment, Organization, UserAccount, UserRole } from '../../types/ppm';
 import { CURRENCIES } from '../../types/ppm';
@@ -18,6 +29,8 @@ export function AuthScreen({
   hasOrganizations,
   darkMode,
   onToggleDark,
+  serviceError,
+  onRetryConnection,
   onAuthenticated,
 }: {
   env: AppEnvironment;
@@ -25,9 +38,12 @@ export function AuthScreen({
   hasOrganizations: boolean;
   darkMode: boolean;
   onToggleDark: () => void;
-  onAuthenticated: (result: AuthResult) => void;
+  serviceError?: string | null;
+  onRetryConnection?: () => Promise<void> | void;
+  onAuthenticated: (result: AuthResult) => Promise<void> | void;
 }) {
   const { lang, toggleLang, tr } = useLanguage();
+  const [retryingConn, setRetryingConn] = useState(false);
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>(
     env === 'OFFICIAL' && !hasOrganizations ? 'register' : 'login',
   );
@@ -75,8 +91,9 @@ export function AuthScreen({
         body: JSON.stringify({ email, password, orgCode }),
       });
       setInMemoryAuthToken(res.token);
-      onAuthenticated(res);
+      await onAuthenticated(res);
     } catch (err) {
+      console.error('[ActivePMO Login Error]', err);
       setError(err instanceof Error ? err.message : tr('Falha ao autenticar.', 'Authentication failed.'));
     } finally {
       setLoading(false);
@@ -93,8 +110,9 @@ export function AuthScreen({
         body: JSON.stringify({ role }),
       });
       setInMemoryAuthToken(res.token);
-      onAuthenticated(res);
+      await onAuthenticated(res);
     } catch (err) {
+      console.error('[ActivePMO Sandbox Login Error]', err);
       setError(err instanceof Error ? err.message : tr('Falha no acesso Sandbox.', 'Sandbox login failed.'));
     } finally {
       setLoading(false);
@@ -121,8 +139,9 @@ export function AuthScreen({
         }),
       });
       setInMemoryAuthToken(res.token);
-      onAuthenticated(res);
+      await onAuthenticated(res);
     } catch (err) {
+      console.error('[ActivePMO Register Organization Error]', err);
       setError(err instanceof Error ? err.message : tr('Erro ao registrar organização.', 'Failed to register organization.'));
     } finally {
       setLoading(false);
@@ -147,6 +166,7 @@ export function AuthScreen({
       if (res.sandboxResetCode) setResetCode(res.sandboxResetCode);
       setResetStep('confirm');
     } catch (err) {
+      console.error('[ActivePMO Reset Request Error]', err);
       setError(err instanceof Error ? err.message : tr('Erro ao solicitar recuperação.', 'Failed to request reset.'));
     } finally {
       setLoading(false);
@@ -169,6 +189,7 @@ export function AuthScreen({
       setEmail(resetEmail);
       setResetStep('request');
     } catch (err) {
+      console.error('[ActivePMO Reset Confirm Error]', err);
       setError(err instanceof Error ? err.message : tr('Erro ao redefinir senha.', 'Failed to reset password.'));
     } finally {
       setLoading(false);
@@ -361,6 +382,50 @@ export function AuthScreen({
               {tr('Recuperar Senha', 'Reset Password')}
             </button>
           </div>
+
+          {serviceError && (
+            <div className="mb-4 p-4 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 flex-1">
+                  <div className="font-semibold">
+                    {tr('Serviço de dados / autenticação indisponível no momento', 'Data / authentication service currently unavailable')}
+                  </div>
+                  <p className="leading-relaxed">{serviceError}</p>
+                  <p className="text-[11px] opacity-80">
+                    {getConfiguredApiBaseUrl()
+                      ? `${tr('Endpoint configurado:', 'Configured endpoint:')} ${getConfiguredApiBaseUrl()}`
+                      : tr(
+                          'Se publicado de forma estática no Netlify, configure a variável de ambiente VITE_API_BASE_URL com a URL do servidor backend.',
+                          'If deployed statically on Netlify, set the VITE_API_BASE_URL environment variable to your backend server URL.',
+                        )}
+                  </p>
+                </div>
+              </div>
+              {onRetryConnection && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={retryingConn}
+                    onClick={async () => {
+                      setRetryingConn(true);
+                      try {
+                        await onRetryConnection();
+                      } finally {
+                        setRetryingConn(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[11px] font-semibold"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${retryingConn ? 'animate-spin' : ''}`} />
+                    {retryingConn
+                      ? tr('Verificando...', 'Checking...')
+                      : tr('Verificar Conexão Novamente', 'Retry Connection')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {error && (
             <div className="mb-4 px-4 py-3 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-xs text-red-800 dark:text-red-200">

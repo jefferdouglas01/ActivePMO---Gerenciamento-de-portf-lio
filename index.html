@@ -14,7 +14,14 @@
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased">
-    <div id="root"></div>
+    <div id="root">
+      <div class="min-h-screen flex items-center justify-center p-6 text-center">
+        <div class="space-y-2">
+          <div class="w-8 h-8 mx-auto rounded-full border-2 border-slate-300 border-t-[#0F2942] animate-spin"></div>
+          <p class="text-sm font-medium text-slate-600">Inicializando ActivePMO...</p>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
