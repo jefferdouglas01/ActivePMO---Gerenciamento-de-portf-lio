@@ -1,0 +1,818 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Upload, Download, FileSpreadsheet, FileDown, Edit3, RefreshCw, Globe2 } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
+import {
+  downloadFinancialTemplateExcel,
+  exportPortfolioToExcel,
+  exportPortfolioToPDF,
+  parseFinancialExcelFile,
+} from '../../lib/exports';
+import { convertToBaseCurrency, formatCurrency, formatDateTimeBR } from '../../lib/formatters';
+import { useLanguage } from '../../lib/i18n';
+import type { DashboardFilters, PortfolioSnapshot, Project, UserAccount } from '../../types/ppm';
+import { calculateFinancialMetrics, CURRENCIES } from '../../types/ppm';
+import { Modal } from '../ui/ToastAndModal';
+
+export function FinancialModule({
+  snapshot,
+  user,
+  filters,
+  onRefresh,
+  onNotify,
+}: {
+  snapshot: PortfolioSnapshot;
+  user: UserAccount;
+  filters: DashboardFilters;
+  onRefresh: () => Promise<void>;
+  onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
+}) {
+  const { lang, tr, trEnum } = useLanguage();
+  const isAdmin = user.role === 'ADMINISTRATIVO';
+  const baseCurrency = snapshot.organization.baseCurrency;
+  const activeProjects = snapshot.projects.filter((p) => !p.archived);
+  const finMap = new Map(snapshot.financials.map((f) => [f.projectId, f]));
+  const unitMap = new Map(snapshot.units.map((u) => [u.id, u]));
+  const progMap = new Map(snapshot.programs.map((p) => [p.id, p]));
+
+  const [viewMode, setViewMode] = useState<'project' | 'program' | 'unit'>('project');
+  const [unitFilter, setUnitFilter] = useState('ALL');
+  const [syncingFx, setSyncingFx] = useState(false);
+
+  const visibleProjects = activeProjects.filter(
+    (p) => unitFilter === 'ALL' || p.unitId === unitFilter,
+  );
+
+  // Totais consolidados convertidos para moeda base
+  const portfolioTotals = visibleProjects.reduce(
+    (acc, p) => {
+      const f = finMap.get(p.id);
+      const curr = f?.currency ?? p.currency;
+      const toBase = (v: number) => convertToBaseCurrency(v, curr, baseCurrency, snapshot.exchangeRates);
+      const budget = toBase(f?.budget ?? p.approvedBudget);
+      const ytd = toBase(f?.ytdBooked ?? 0);
+      const committed = toBase(f?.committed ?? 0);
+      const remaining = toBase(f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0)));
+      const forecast = toBase(f?.forecast ?? (f?.committed ?? 0) + (f?.remainingToCommit ?? p.approvedBudget));
+      const deviation = forecast - budget;
+      return {
+        budget: acc.budget + budget,
+        ytd: acc.ytd + ytd,
+        committed: acc.committed + committed,
+        remaining: acc.remaining + remaining,
+        forecast: acc.forecast + forecast,
+        deviation: acc.deviation + deviation,
+      };
+    },
+    { budget: 0, ytd: 0, committed: 0, remaining: 0, forecast: 0, deviation: 0 },
+  );
+
+  // Modal edição financeira do projeto
+  const [editProject, setEditProject] = useState<Project | null>(null);
+  const [finForm, setFinForm] = useState({
+    currency: baseCurrency,
+    budget: '0',
+    ytdBooked: '0',
+    committed: '0',
+    remainingToCommit: '0',
+    manualRemainingOverride: false,
+    note: '',
+  });
+
+  const openEditFin = (p: Project) => {
+    const f = finMap.get(p.id);
+    setEditProject(p);
+    setFinForm({
+      currency: f?.currency ?? p.currency,
+      budget: String(f?.budget ?? p.approvedBudget),
+      ytdBooked: String(f?.ytdBooked ?? 0),
+      committed: String(f?.committed ?? 0),
+      remainingToCommit: String(f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0))),
+      manualRemainingOverride: f?.manualRemainingOverride ?? false,
+      note: '',
+    });
+  };
+
+  const previewCalc = calculateFinancialMetrics({
+    budget: Number(finForm.budget) || 0,
+    ytdBooked: Number(finForm.ytdBooked) || 0,
+    committed: Number(finForm.committed) || 0,
+    remainingToCommit: Number(finForm.remainingToCommit) || 0,
+    manualRemainingOverride: finForm.manualRemainingOverride,
+  });
+
+  const saveProjectFinancial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editProject) return;
+    try {
+      await apiFetch(`/api/financials/${editProject.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          currency: finForm.currency,
+          budget: Number(finForm.budget) || 0,
+          ytdBooked: Number(finForm.ytdBooked) || 0,
+          committed: Number(finForm.committed) || 0,
+          remainingToCommit: Number(finForm.remainingToCommit) || 0,
+          manualRemainingOverride: finForm.manualRemainingOverride,
+          note: finForm.note || tr('Atualização financeira manual', 'Manual financial update'),
+        }),
+      });
+      await onRefresh();
+      setEditProject(null);
+      onNotify(
+        'success',
+        tr(
+          `Indicadores financeiros de ${editProject.code} atualizados.`,
+          `Financial indicators for ${editProject.code} updated.`,
+        ),
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : tr('Erro ao atualizar financeiro.', 'Failed to update financials.'),
+      );
+    }
+  };
+
+  // Taxas de câmbio (sincronizado com cotações reais do snapshot)
+  const [ratesModalOpen, setRatesModalOpen] = useState(false);
+  const selectableCurrencies = CURRENCIES.filter((c) => c !== baseCurrency);
+  const [rateCurrency, setRateCurrency] = useState<string>(selectableCurrencies[0] ?? 'USD');
+  const [rateValue, setRateValue] = useState('');
+
+  useEffect(() => {
+    const found = snapshot.exchangeRates.find(
+      (r) => r.currency.toUpperCase() === rateCurrency.toUpperCase(),
+    );
+    if (found) {
+      setRateValue(String(found.rateToBase));
+    }
+  }, [rateCurrency, snapshot.exchangeRates]);
+
+  const handleSyncLiveRates = async () => {
+    setSyncingFx(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        updated: number;
+        source: string;
+        rateDate: string;
+      }>('/api/exchange-rates/sync', { method: 'POST' });
+      await onRefresh();
+      onNotify(
+        'success',
+        tr(
+          `Câmbio atualizado em tempo real (${res.source}, ref. ${res.rateDate}).`,
+          `Live exchange rates synced (${res.source}, ref. ${res.rateDate}).`,
+        ),
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error
+          ? err.message
+          : tr('Não foi possível sincronizar cotações ao vivo.', 'Failed to sync live market rates.'),
+      );
+    } finally {
+      setSyncingFx(false);
+    }
+  };
+
+  const saveRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/exchange-rates', {
+        method: 'PUT',
+        body: JSON.stringify({ currency: rateCurrency, rateToBase: Number(rateValue) }),
+      });
+      await onRefresh();
+      onNotify('success', tr(`Taxa ${rateCurrency} atualizada.`, `Rate ${rateCurrency} updated.`));
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar câmbio.', 'Failed to save exchange rate.'));
+    }
+  };
+
+  // Importação Excel
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const handleExcelFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const rows = await parseFinancialExcelFile(file);
+      if (rows.length === 0) {
+        onNotify('error', tr('Nenhuma linha válida encontrada na planilha.', 'No valid rows found in spreadsheet.'));
+        return;
+      }
+      const res = await apiFetch<{ updatedCount: number; errors: string[] }>('/api/financials/import', {
+        method: 'POST',
+        body: JSON.stringify({ rows }),
+      });
+      await onRefresh();
+      onNotify(
+        res.errors.length ? 'info' : 'success',
+        tr(
+          `${res.updatedCount} projeto(s) importados.${res.errors.length ? ` Avisos: ${res.errors.join(' ')}` : ''}`,
+          `${res.updatedCount} project(s) imported.${res.errors.length ? ` Warnings: ${res.errors.join(' ')}` : ''}`,
+        ),
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : tr('Erro ao importar planilha.', 'Failed to import spreadsheet.'));
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  // Agrupamentos para Unidade e Programa
+  const groupSummary = (keyFn: (p: Project) => { key: string; label: string }) => {
+    const map = new Map<
+      string,
+      { label: string; budget: number; ytd: number; committed: number; remaining: number; forecast: number; deviation: number }
+    >();
+    for (const p of visibleProjects) {
+      const { key, label } = keyFn(p);
+      const f = finMap.get(p.id);
+      const curr = f?.currency ?? p.currency;
+      const toBase = (v: number) => convertToBaseCurrency(v, curr, baseCurrency, snapshot.exchangeRates);
+      const b = toBase(f?.budget ?? p.approvedBudget);
+      const y = toBase(f?.ytdBooked ?? 0);
+      const c = toBase(f?.committed ?? 0);
+      const r = toBase(f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0)));
+      const fc = toBase(f?.forecast ?? (f?.committed ?? 0) + (f?.remainingToCommit ?? p.approvedBudget));
+      const cur = map.get(key) || { label, budget: 0, ytd: 0, committed: 0, remaining: 0, forecast: 0, deviation: 0 };
+      map.set(key, {
+        label,
+        budget: cur.budget + b,
+        ytd: cur.ytd + y,
+        committed: cur.committed + c,
+        remaining: cur.remaining + r,
+        forecast: cur.forecast + fc,
+        deviation: cur.deviation + (fc - b),
+      });
+    }
+    return Array.from(map.values());
+  };
+
+  const unitGroups = groupSummary((p) => ({
+    key: p.unitId,
+    label: unitMap.get(p.unitId)?.name ?? tr('Sem unidade', 'No unit'),
+  }));
+  const programGroups = groupSummary((p) => ({
+    key: p.programId ?? 'INDEP',
+    label: p.programId
+      ? progMap.get(p.programId)?.name ?? tr('Programa', 'Program')
+      : tr('Projetos Independentes', 'Independent Projects'),
+  }));
+
+  const foreignRates = snapshot.exchangeRates.filter(
+    (r) => r.currency.toUpperCase() !== baseCurrency.toUpperCase(),
+  );
+  const latestFxUpdate = foreignRates.reduce<string | null>((latest, r) => {
+    if (!r.updatedAt) return latest;
+    return !latest || r.updatedAt > latest ? r.updatedAt : latest;
+  }, null);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[#0F2942] dark:text-white">
+            {tr('Controle Financeiro do Portfólio', 'Portfolio Financial Control')}
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            {tr(
+              'Forecast = Committed + Remaining to Commit · Desvio = Forecast − Budget · YTD nunca somado ao Committed.',
+              'Forecast = Committed + Remaining to Commit · Variance = Forecast − Budget · YTD never added to Committed.',
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingFx}
+            onClick={handleSyncLiveRates}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/60 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingFx ? 'animate-spin' : ''}`} />
+            {syncingFx
+              ? tr('Sincronizando Câmbio...', 'Syncing FX...')
+              : tr('Atualizar Câmbio Agora', 'Sync Live FX')}
+          </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() => setRatesModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+              >
+                <Globe2 className="w-3.5 h-3.5" />
+                {tr('Taxas de Câmbio', 'Exchange Rates')}
+              </button>
+              <button
+                type="button"
+                onClick={() => downloadFinancialTemplateExcel(visibleProjects, snapshot)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {tr('Modelo Excel', 'Excel Template')}
+              </button>
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                {tr('Importar Excel', 'Import Excel')}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={handleExcelFile}
+                  className="hidden"
+                />
+              </label>
+            </>
+          )}
+          {user.canExport && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  exportPortfolioToExcel({
+                    snapshot,
+                    filters,
+                    filteredProjects: visibleProjects,
+                    reportTitle: tr('Financeiro-Portfolio', 'Portfolio-Financials'),
+                    lang,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                {tr('Exportar Excel', 'Export Excel')}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const artifact = await exportPortfolioToPDF({
+                      snapshot,
+                      filters,
+                      filteredProjects: visibleProjects,
+                      reportTitle: tr('Relatório Financeiro', 'Financial Report'),
+                      reportType: 'financial-portfolio',
+                      lang,
+                    });
+                    try {
+                      await apiFetch('/api/reports/history', {
+                        method: 'POST',
+                        body: JSON.stringify(artifact),
+                      });
+                      await onRefresh();
+                    } catch {
+                      // Non-blocking history write
+                    }
+                    onNotify('success', tr('Relatório Financeiro exportado em PDF.', 'Financial Report exported to PDF.'));
+                  } catch (err) {
+                    onNotify('error', err instanceof Error ? err.message : tr('Erro ao exportar PDF.', 'Failed to export PDF.'));
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] dark:bg-sky-600 text-white text-xs font-semibold"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                {tr('Exportar PDF', 'Export PDF')}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Barra de Cotações em Tempo Real */}
+      {foreignRates.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-semibold text-[#0F2942] dark:text-sky-300 inline-flex items-center gap-1.5">
+              <Globe2 className="w-3.5 h-3.5" />
+              {tr(`Câmbio Automático (Base ${baseCurrency}):`, `Live FX Rates (Base ${baseCurrency}):`)}
+            </span>
+            {foreignRates.map((r) => (
+              <span
+                key={r.id}
+                className="px-2.5 py-1 rounded-md bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono"
+                title={trEnum(r.updatedBy)}
+              >
+                1 {r.currency} = <strong>{Number(r.rateToBase).toFixed(4)}</strong> {baseCurrency}
+              </span>
+            ))}
+          </div>
+          {latestFxUpdate && (
+            <span className="text-[11px] text-slate-500">
+              {tr('Última atualização:', 'Last synced:')} {formatDateTimeBR(latestFxUpdate, lang)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Consolidação Geral na Moeda Base */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        {[
+          [tr('Budget Total', 'Total Budget'), portfolioTotals.budget, 'text-[#0F2942] dark:text-white'],
+          ['YTD (Booked)', portfolioTotals.ytd, 'text-slate-700 dark:text-slate-200'],
+          ['Committed', portfolioTotals.committed, 'text-sky-700 dark:text-sky-400'],
+          ['Remaining to Commit', portfolioTotals.remaining, 'text-slate-700 dark:text-slate-200'],
+          [tr('Forecast Total', 'Total Forecast'), portfolioTotals.forecast, 'text-[#0F2942] dark:text-white'],
+          [
+            tr('Desvio Esperado', 'Expected Variance'),
+            portfolioTotals.deviation,
+            portfolioTotals.deviation > 0 ? 'text-red-600' : 'text-emerald-600',
+          ],
+        ].map(([label, val, cls]) => (
+          <div key={String(label)} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <div className="text-[11px] font-medium text-slate-500">
+              {label} ({baseCurrency})
+            </div>
+            <div className={`text-base font-bold font-mono tabular-figures mt-1.5 ${cls}`}>
+              {formatCurrency(Number(val), baseCurrency, lang)}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Filtros & Alternador de Consolidação */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg">
+          {(
+            [
+              ['project', tr('Por Projeto', 'By Project')],
+              ['program', tr('Por Programa', 'By Program')],
+              ['unit', tr('Por Unidade', 'By Unit')],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setViewMode(id)}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                viewMode === id
+                  ? 'bg-white dark:bg-slate-800 text-[#0F2942] dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <select
+          value={unitFilter}
+          onChange={(e) => setUnitFilter(e.target.value)}
+          className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+        >
+          <option value="ALL">{tr('ALL (Todas as Unidades)', 'ALL (All Units)')}</option>
+          {snapshot.units.map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.code} · {u.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Tabela Principal */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="overflow-x-auto">
+          {viewMode === 'project' ? (
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="text-left px-4 py-3 font-semibold">{tr('Projeto', 'Project')}</th>
+                  <th className="text-left px-4 py-3 font-semibold">{tr('Moeda', 'Currency')}</th>
+                  <th className="text-right px-4 py-3 font-semibold">Budget</th>
+                  <th className="text-right px-4 py-3 font-semibold">YTD (Booked)</th>
+                  <th className="text-right px-4 py-3 font-semibold">Committed</th>
+                  <th className="text-right px-4 py-3 font-semibold">Remaining</th>
+                  <th className="text-right px-4 py-3 font-semibold">Forecast</th>
+                  <th className="text-right px-4 py-3 font-semibold">{tr('Desvio Esperado', 'Expected Variance')}</th>
+                  {isAdmin && <th className="text-right px-4 py-3 font-semibold">{tr('Editar', 'Edit')}</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {visibleProjects.map((p) => {
+                  const f = finMap.get(p.id);
+                  const curr = f?.currency ?? p.currency;
+                  const budget = f?.budget ?? p.approvedBudget;
+                  const ytd = f?.ytdBooked ?? 0;
+                  const committed = f?.committed ?? 0;
+                  const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
+                  const forecast = f?.forecast ?? committed + remaining;
+                  const deviation = f?.expectedDeviation ?? forecast - budget;
+                  return (
+                    <tr key={p.id}>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold">{p.code} · {p.name}</div>
+                        <div className="text-[11px] text-slate-500">{unitMap.get(p.unitId)?.name ?? '—'}</div>
+                      </td>
+                      <td className="px-4 py-3 font-mono">{curr}</td>
+                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(budget, curr, lang)}</td>
+                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(ytd, curr, lang)}</td>
+                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(committed, curr, lang)}</td>
+                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(remaining, curr, lang)}</td>
+                      <td className="px-4 py-3 text-right tabular-figures font-bold">{formatCurrency(forecast, curr, lang)}</td>
+                      <td className={`px-4 py-3 text-right tabular-figures font-bold ${deviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                        {formatCurrency(deviation, curr, lang)}
+                      </td>
+                      {isAdmin && (
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => openEditFin(p)}
+                            className="p-1 text-sky-600 hover:text-sky-800"
+                            title={tr('Atualizar financeiro', 'Edit financials')}
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="text-left px-4 py-3 font-semibold">
+                    {viewMode === 'unit' ? tr('Unidade', 'Unit') : tr('Programa', 'Program')} ({baseCurrency})
+                  </th>
+                  <th className="text-right px-4 py-3 font-semibold">Budget</th>
+                  <th className="text-right px-4 py-3 font-semibold">YTD (Booked)</th>
+                  <th className="text-right px-4 py-3 font-semibold">Committed</th>
+                  <th className="text-right px-4 py-3 font-semibold">Remaining</th>
+                  <th className="text-right px-4 py-3 font-semibold">Forecast</th>
+                  <th className="text-right px-4 py-3 font-semibold">{tr('Desvio', 'Variance')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {(viewMode === 'unit' ? unitGroups : programGroups).map((g) => (
+                  <tr key={g.label}>
+                    <td className="px-4 py-3 font-semibold">{g.label}</td>
+                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.budget, baseCurrency, lang)}</td>
+                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.ytd, baseCurrency, lang)}</td>
+                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.committed, baseCurrency, lang)}</td>
+                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.remaining, baseCurrency, lang)}</td>
+                    <td className="px-4 py-3 text-right tabular-figures font-bold">{formatCurrency(g.forecast, baseCurrency, lang)}</td>
+                    <td className={`px-4 py-3 text-right tabular-figures font-bold ${g.deviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                      {formatCurrency(g.deviation, baseCurrency, lang)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Histórico Financeiro */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+          <h2 className="text-sm font-bold text-[#0F2942] dark:text-white">
+            {tr('Histórico de Atualizações Financeiras', 'Financial Update History')}
+          </h2>
+        </div>
+        <div className="overflow-x-auto max-h-72">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+              <tr>
+                <th className="text-left px-4 py-2.5">{tr('Data/Hora', 'Date/Time')}</th>
+                <th className="text-left px-4 py-2.5">{tr('Projeto', 'Project')}</th>
+                <th className="text-left px-4 py-2.5">{tr('Origem', 'Source')}</th>
+                <th className="text-right px-4 py-2.5">Budget</th>
+                <th className="text-right px-4 py-2.5">Forecast</th>
+                <th className="text-right px-4 py-2.5">{tr('Desvio', 'Variance')}</th>
+                <th className="text-left px-4 py-2.5">{tr('Responsável / Nota', 'Owner / Note')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {snapshot.financialHistory.slice(0, 30).map((fh) => {
+                const prj = snapshot.projects.find((x) => x.id === fh.projectId);
+                return (
+                  <tr key={fh.id}>
+                    <td className="px-4 py-2 tabular-figures whitespace-nowrap">{formatDateTimeBR(fh.createdAt, lang)}</td>
+                    <td className="px-4 py-2 font-mono">{prj?.code ?? '—'}</td>
+                    <td className="px-4 py-2">{trEnum(fh.source)}</td>
+                    <td className="px-4 py-2 text-right tabular-figures">{formatCurrency(fh.budget, fh.currency, lang)}</td>
+                    <td className="px-4 py-2 text-right tabular-figures font-semibold">{formatCurrency(fh.forecast, fh.currency, lang)}</td>
+                    <td className={`px-4 py-2 text-right tabular-figures ${fh.expectedDeviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                      {formatCurrency(fh.expectedDeviation, fh.currency, lang)}
+                    </td>
+                    <td className="px-4 py-2 text-slate-500">
+                      {fh.changedByName} · {fh.note}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Modal Edição Financeira */}
+      <Modal
+        open={Boolean(editProject)}
+        title={
+          editProject
+            ? tr(
+                `Atualizar Financeiro — ${editProject.code} ${editProject.name}`,
+                `Edit Financials — ${editProject.code} ${editProject.name}`,
+              )
+            : ''
+        }
+        subtitle={tr(
+          'Fórmulas aplicadas automaticamente: Forecast = Committed + Remaining to Commit.',
+          'Auto-calculated formulas: Forecast = Committed + Remaining to Commit.',
+        )}
+        onClose={() => setEditProject(null)}
+      >
+        <form onSubmit={saveProjectFinancial} className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-xs font-medium mb-1">{tr('Moeda', 'Currency')}</label>
+              <select
+                value={finForm.currency}
+                onChange={(e) => setFinForm({ ...finForm, currency: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                {CURRENCIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">{tr('Budget (Orçamento)', 'Budget')}</label>
+              <input
+                type="number"
+                step="any"
+                value={finForm.budget}
+                onChange={(e) => setFinForm({ ...finForm, budget: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">YTD (Booked)</label>
+              <input
+                type="number"
+                step="any"
+                value={finForm.ytdBooked}
+                onChange={(e) => setFinForm({ ...finForm, ytdBooked: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Committed</label>
+              <input
+                type="number"
+                step="any"
+                value={finForm.committed}
+                onChange={(e) => setFinForm({ ...finForm, committed: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+            <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={finForm.manualRemainingOverride}
+                onChange={(e) => setFinForm({ ...finForm, manualRemainingOverride: e.target.checked })}
+              />
+              {tr(
+                'Informar Remaining to Commit manualmente (caso contrário: Budget − Committed)',
+                'Override Remaining to Commit manually (otherwise: Budget − Committed)',
+              )}
+            </label>
+            {finForm.manualRemainingOverride && (
+              <input
+                type="number"
+                step="any"
+                value={finForm.remainingToCommit}
+                onChange={(e) => setFinForm({ ...finForm, remainingToCommit: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            )}
+            <div className="grid grid-cols-3 gap-3 pt-2 text-xs">
+              <div>
+                <span className="text-slate-500">Remaining:</span>{' '}
+                <strong className="font-mono">{formatCurrency(previewCalc.remainingToCommit, finForm.currency, lang)}</strong>
+              </div>
+              <div>
+                <span className="text-slate-500">Forecast:</span>{' '}
+                <strong className="font-mono">{formatCurrency(previewCalc.forecast, finForm.currency, lang)}</strong>
+              </div>
+              <div>
+                <span className="text-slate-500">{tr('Desvio Esperado:', 'Expected Variance:')}</span>{' '}
+                <strong className={`font-mono ${previewCalc.expectedDeviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                  {formatCurrency(previewCalc.expectedDeviation, finForm.currency, lang)}
+                </strong>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium mb-1">{tr('Observação / Justificativa', 'Notes / Rationale')}</label>
+            <input
+              type="text"
+              value={finForm.note}
+              onChange={(e) => setFinForm({ ...finForm, note: e.target.value })}
+              placeholder={tr('Motivo da revisão financeira', 'Reason for financial revision')}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setEditProject(null)} className="px-4 py-2 rounded-lg border text-xs font-semibold">
+              {tr('Cancelar', 'Cancel')}
+            </button>
+            <button type="submit" className="px-5 py-2 rounded-lg bg-[#0F2942] dark:bg-sky-600 text-white text-xs font-semibold">
+              {tr('Salvar Valores', 'Save Values')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Modal Taxas de Câmbio */}
+      <Modal
+        open={ratesModalOpen}
+        title={tr(`Taxas de Câmbio (Base: ${baseCurrency})`, `Exchange Rates (Base: ${baseCurrency})`)}
+        subtitle={tr(
+          'Sincronizado automaticamente com cotações de mercado em tempo real; ajuste manualmente se necessário.',
+          'Automatically synced with live market rates; override manually if needed.',
+        )}
+        onClose={() => setRatesModalOpen(false)}
+        maxWidth="max-w-lg"
+      >
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800">
+            <span className="text-xs text-sky-900 dark:text-sky-200">
+              {tr('Atualizar cotações oficiais de mercado agora', 'Refresh live market exchange rates now')}
+            </span>
+            <button
+              type="button"
+              disabled={syncingFx}
+              onClick={handleSyncLiveRates}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingFx ? 'animate-spin' : ''}`} />
+              {syncingFx ? tr('Atualizando...', 'Syncing...') : tr('Sincronizar Agora', 'Sync Now')}
+            </button>
+          </div>
+
+          <form onSubmit={saveRate} className="grid grid-cols-3 gap-2 items-end">
+            <div>
+              <label className="block text-xs font-medium mb-1">{tr('Moeda', 'Currency')}</label>
+              <select
+                value={rateCurrency}
+                onChange={(e) => setRateCurrency(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                {CURRENCIES.filter((c) => c !== baseCurrency).map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">
+                {tr(`Taxa para ${baseCurrency}`, `Rate to ${baseCurrency}`)}
+              </label>
+              <input
+                type="number"
+                step="0.0001"
+                min="0.0001"
+                required
+                value={rateValue}
+                onChange={(e) => setRateValue(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+            <button type="submit" className="px-4 py-2 rounded-lg bg-[#0F2942] dark:bg-sky-600 text-white text-xs font-semibold">
+              {tr('Salvar Ajuste', 'Save Override')}
+            </button>
+          </form>
+
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+            {snapshot.exchangeRates.map((r) => (
+              <div key={r.id} className="px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="font-mono font-semibold">1 {r.currency}</span>
+                <span className="font-mono">
+                  = {Number(r.rateToBase).toFixed(4)} {baseCurrency}
+                </span>
+                <span className="text-[11px] text-slate-500 text-right">
+                  {trEnum(r.updatedBy)} · {formatDateTimeBR(r.updatedAt, lang)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

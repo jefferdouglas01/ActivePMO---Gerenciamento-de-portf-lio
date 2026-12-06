@@ -1,0 +1,6 @@
+{
+  "name": "StrataPPM",
+  "description": "Plataforma corporativa multicliente para governança, controle financeiro, reporte semanal e acompanhamento executivo de portfólios de projetos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
