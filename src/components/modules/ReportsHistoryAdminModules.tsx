@@ -16,7 +16,6 @@ import {
   CheckCircle2,
   XCircle,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../../lib/api';
 import {
   exportPortfolioToExcel,
   exportPortfolioToPDF,
@@ -32,11 +31,25 @@ import {
 } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
 import { validateAndPrepareLogoFile } from '../../lib/logoUpload';
+import {
+  archiveReportInFirestore,
+  createOrgUserInFirestore,
+  createUnitInFirestore,
+  deleteUnitInFirestore,
+  formatReadableFirebaseError,
+  getTrashedProjectDetailsFromFirestore,
+  permanentDeleteTrashedProjectInFirestore,
+  restoreTrashedProjectInFirestore,
+  saveOrganizationVisualIdentity,
+  sendFirebasePasswordReset,
+  updateOrganizationSettings,
+  updateOrgUserInFirestore,
+  updateUnitInFirestore,
+} from '../../lib/ppmService';
 import type {
   AppEnvironment,
   DashboardFilters,
   GeneratedReportRecord,
-  Organization,
   PortfolioSnapshot,
   Project,
   ReportTypeId,
@@ -107,17 +120,14 @@ export function ReportsModule({
         lang,
       });
       try {
-        await apiFetch('/api/reports/history', {
-          method: 'POST',
-          body: JSON.stringify(artifact),
-        });
+        await archiveReportInFirestore(snapshot.organization, artifact, user);
         if (onRefresh) await onRefresh();
       } catch {
         // Histórico secundário não impede a entrega do PDF já baixado
       }
       onNotify('success', tr(`PDF "${selectedReportLabel}" gerado e arquivado no histórico.`, `PDF "${selectedReportLabel}" generated and archived.`));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao gerar PDF.', 'Failed to generate PDF.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao gerar PDF.', 'Failed to generate PDF.')));
     } finally {
       setExportingPdf(false);
     }
@@ -640,12 +650,14 @@ export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }
  * ==========================================================================*/
 export function AdministrationModule({
   snapshot,
+  user,
   env,
   onOpenWizard,
   onRefresh,
   onNotify,
 }: {
   snapshot: PortfolioSnapshot;
+  user: UserAccount;
   env: AppEnvironment;
   onOpenWizard: () => void;
   onRefresh: () => Promise<void>;
@@ -720,40 +732,42 @@ export function AdministrationModule({
     if (target === 'client') {
       setSavingClientIdentity(true);
       try {
-        await apiFetch<Organization>('/api/organization/visual-identity', {
-          method: 'PUT',
-          body: JSON.stringify({
+        await saveOrganizationVisualIdentity(
+          snapshot.organization.id,
+          {
             target: 'client',
             companyName: clientNameDraft.trim(),
             logoDataUrl: clientLogoDraft,
-          }),
-        });
+          },
+          user,
+        );
         await onRefresh();
         setClientLogoDirty(false);
         onNotify('success', tr('Logomarca do Cliente salva com sucesso.', 'Client logo saved successfully.'));
       } catch (err) {
-        onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar Logomarca do Cliente.', 'Error saving Client logo.'));
+        onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar Logomarca do Cliente.', 'Error saving Client logo.')));
       } finally {
         setSavingClientIdentity(false);
       }
     } else {
       setSavingManagingIdentity(true);
       try {
-        await apiFetch<Organization>('/api/organization/visual-identity', {
-          method: 'PUT',
-          body: JSON.stringify({
+        await saveOrganizationVisualIdentity(
+          snapshot.organization.id,
+          {
             target: 'managing',
             companyName: managingNameDraft.trim(),
             logoDataUrl: managingLogoDraft,
-          }),
-        });
+          },
+          user,
+        );
         await onRefresh();
         setManagingLogoDirty(false);
         onNotify('success', tr('Logomarca da Empresa Gerenciadora salva com sucesso.', 'Managing company logo saved successfully.'));
       } catch (err) {
         onNotify(
           'error',
-          err instanceof Error ? err.message : tr('Erro ao salvar Logomarca da Gerenciadora.', 'Error saving Managing company logo.'),
+          formatReadableFirebaseError(err, tr('Erro ao salvar Logomarca da Gerenciadora.', 'Error saving Managing company logo.')),
         );
       } finally {
         setSavingManagingIdentity(false);
@@ -793,14 +807,11 @@ export function AdministrationModule({
   const saveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch('/api/organization', {
-        method: 'PATCH',
-        body: JSON.stringify(companyForm),
-      });
+      await updateOrganizationSettings(snapshot.organization.id, companyForm, user);
       await onRefresh();
       onNotify('success', tr('Dados da empresa atualizados.', 'Company settings updated.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao atualizar empresa.', 'Error updating company settings.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao atualizar empresa.', 'Error updating company settings.')));
     }
   };
 
@@ -853,32 +864,40 @@ export function AdministrationModule({
 
     try {
       if (editingUnit) {
-        await apiFetch(`/api/units/${editingUnit.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ ...unitForm, code: cleanCode }),
-        });
+        await updateUnitInFirestore(
+          snapshot.organization.id,
+          editingUnit.id,
+          { ...unitForm, code: cleanCode },
+          snapshot.units,
+          user,
+        );
         onNotify('success', tr('Unidade atualizada.', 'Unit updated.'));
       } else {
-        await apiFetch('/api/units', {
-          method: 'POST',
-          body: JSON.stringify({ ...unitForm, code: cleanCode }),
-        });
+        await createUnitInFirestore(
+          snapshot.organization.id,
+          { ...unitForm, code: cleanCode },
+          snapshot.units,
+          user,
+        );
         onNotify('success', tr('Unidade cadastrada.', 'Unit created.'));
       }
       await onRefresh();
       setUnitModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar unidade.', 'Error saving unit.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar unidade.', 'Error saving unit.')));
     }
   };
 
   const toggleUnitStatus = async (u: Unit) => {
     try {
       const nextStatus = u.status === 'Ativa' ? 'Inativa' : 'Ativa';
-      await apiFetch(`/api/units/${u.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: nextStatus }),
-      });
+      await updateUnitInFirestore(
+        snapshot.organization.id,
+        u.id,
+        { status: nextStatus },
+        snapshot.units,
+        user,
+      );
       await onRefresh();
       onNotify(
         'success',
@@ -888,17 +907,17 @@ export function AdministrationModule({
         ),
       );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao alterar situação da unidade.', 'Error changing unit status.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao alterar situação da unidade.', 'Error changing unit status.')));
     }
   };
 
   const deleteUnit = async (u: Unit) => {
     try {
-      await apiFetch(`/api/units/${u.id}`, { method: 'DELETE' });
+      await deleteUnitInFirestore(snapshot.organization.id, u, snapshot, user);
       await onRefresh();
       onNotify('success', tr(`Unidade ${u.code} removida.`, `Unit ${u.code} deleted.`));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao excluir unidade.', 'Error deleting unit.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao excluir unidade.', 'Error deleting unit.')));
     }
   };
 
@@ -950,47 +969,78 @@ export function AdministrationModule({
     e.preventDefault();
     try {
       if (editingUser) {
-        await apiFetch(`/api/users/${editingUser.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({
+        await updateOrgUserInFirestore(
+          snapshot.organization.id,
+          editingUser,
+          {
             name: userForm.name,
             role: userForm.role,
             active: userForm.active,
             canExport: userForm.canExport,
             unitIds: userForm.unitIds,
             projectIds: userForm.projectIds,
-          }),
-        });
+          },
+          user,
+        );
         onNotify('success', tr('Permissões e dados do usuário atualizados.', 'User permissions and profile updated.'));
       } else {
-        await apiFetch('/api/users', {
-          method: 'POST',
-          body: JSON.stringify(userForm),
-        });
-        onNotify('success', tr('Usuário cadastrado com sucesso.', 'User created successfully.'));
+        const res = await createOrgUserInFirestore(snapshot.organization, env, userForm, user);
+        onNotify(
+          res.warning ? 'info' : 'success',
+          res.warning || tr('Usuário cadastrado com sucesso.', 'User created successfully.'),
+        );
       }
       await onRefresh();
       setUserModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar usuário.', 'Error saving user.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar usuário.', 'Error saving user.')));
     }
   };
 
   const issuePasswordReset = async (u: UserAccount) => {
+    if (!u.email) {
+      onNotify('error', tr('Usuário sem e-mail cadastrado.', 'User has no registered email.'));
+      return;
+    }
     try {
-      const res = await apiFetch<{ message: string }>(`/api/users/${u.id}/reset-password`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      onNotify('info', res.message);
+      await sendFirebasePasswordReset(u.email);
+      onNotify(
+        'info',
+        tr(
+          `E-mail oficial de redefinição de senha enviado via Firebase Authentication para ${u.email}.`,
+          `Password reset email sent via Firebase Authentication to ${u.email}.`,
+        ),
+      );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao gerar código.', 'Error issuing reset code.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao enviar e-mail de redefinição.', 'Error sending password reset email.')));
     }
   };
 
   const downloadBackup = async () => {
     try {
-      const data = await apiFetch<Record<string, unknown>>('/api/admin/backup');
+      const data = {
+        exportedAt: new Date().toISOString(),
+        environment: env,
+        organization: snapshot.organization,
+        units: snapshot.units,
+        users: snapshot.users,
+        exchangeRates: snapshot.exchangeRates,
+        programs: snapshot.programs,
+        projects: snapshot.projects,
+        trashedProjects: snapshot.trashedProjects,
+        deliverables: snapshot.deliverables,
+        risks: snapshot.risks,
+        weeklyUpdates: snapshot.weeklyUpdates,
+        executiveSummaries: snapshot.executiveSummaries,
+        criticalPoints: snapshot.criticalPoints,
+        actions: snapshot.actions,
+        actionReprogrammings: snapshot.actionReprogrammings,
+        decisions: snapshot.decisions,
+        financials: snapshot.financials,
+        financialHistory: snapshot.financialHistory,
+        generatedReports: snapshot.generatedReports,
+        auditLogs: snapshot.auditLogs,
+      };
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1000,7 +1050,7 @@ export function AdministrationModule({
       URL.revokeObjectURL(url);
       onNotify('success', tr('Backup completo exportado em JSON.', 'Full JSON backup exported.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao gerar backup.', 'Error generating backup.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao gerar backup.', 'Error generating backup.')));
     }
   };
 
@@ -1008,10 +1058,15 @@ export function AdministrationModule({
     setInspectLoading(true);
     setInspectingDetails(null);
     try {
-      const details = await apiFetch<TrashedProjectDetails>(`/api/trash/projects/${p.id}`);
+      const details = await getTrashedProjectDetailsFromFirestore(
+        snapshot.organization.id,
+        p.id,
+        snapshot.units,
+        snapshot.programs,
+      );
       setInspectingDetails(details);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao carregar dados do projeto excluído.', 'Error loading trashed project data.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao carregar dados do projeto excluído.', 'Error loading trashed project data.')));
     } finally {
       setInspectLoading(false);
     }
@@ -1030,10 +1085,13 @@ export function AdministrationModule({
     setRestoreError('');
     try {
       const cleanCode = restoreCode.trim().toUpperCase();
-      await apiFetch(`/api/trash/projects/${restoreTarget.id}/restore`, {
-        method: 'POST',
-        body: JSON.stringify(cleanCode !== restoreTarget.code ? { newCode: cleanCode } : {}),
-      });
+      await restoreTrashedProjectInFirestore(
+        snapshot.organization.id,
+        restoreTarget,
+        cleanCode !== restoreTarget.code ? cleanCode : undefined,
+        snapshot.projects,
+        user,
+      );
       setRestoreTarget(null);
       setInspectingDetails(null);
       await onRefresh();
@@ -1045,10 +1103,11 @@ export function AdministrationModule({
         ),
       );
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'DUPLICATE_PROJECT_CODE') {
-        setRestoreError(err.message);
+      const code = (err as { code?: string })?.code;
+      if (code === 'DUPLICATE_PROJECT_CODE') {
+        setRestoreError(err instanceof Error ? err.message : String(err));
       } else {
-        onNotify('error', err instanceof Error ? err.message : tr('Erro ao restaurar projeto.', 'Error restoring project.'));
+        onNotify('error', formatReadableFirebaseError(err, tr('Erro ao restaurar projeto.', 'Error restoring project.')));
       }
     } finally {
       setRestoring(false);
@@ -1061,10 +1120,15 @@ export function AdministrationModule({
     setPermDetails(null);
     setPermLoading(true);
     try {
-      const details = await apiFetch<TrashedProjectDetails>(`/api/trash/projects/${p.id}`);
+      const details = await getTrashedProjectDetailsFromFirestore(
+        snapshot.organization.id,
+        p.id,
+        snapshot.units,
+        snapshot.programs,
+      );
       setPermDetails(details);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao verificar registros vinculados.', 'Error checking related records.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao verificar registros vinculados.', 'Error checking related records.')));
       setPermTarget(null);
     } finally {
       setPermLoading(false);
@@ -1076,10 +1140,12 @@ export function AdministrationModule({
     if (!permTarget) return;
     setPermDeleting(true);
     try {
-      await apiFetch(`/api/trash/projects/${permTarget.id}/permanent`, {
-        method: 'DELETE',
-        body: JSON.stringify({ confirmCode: permConfirmCode.trim().toUpperCase() }),
-      });
+      await permanentDeleteTrashedProjectInFirestore(
+        snapshot.organization.id,
+        permTarget,
+        permConfirmCode.trim().toUpperCase(),
+        user,
+      );
       setPermTarget(null);
       setPermDetails(null);
       setInspectingDetails(null);
@@ -1092,7 +1158,7 @@ export function AdministrationModule({
         ),
       );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao excluir projeto definitivamente.', 'Error permanently deleting project.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao excluir projeto definitivamente.', 'Error permanently deleting project.')));
     } finally {
       setPermDeleting(false);
     }

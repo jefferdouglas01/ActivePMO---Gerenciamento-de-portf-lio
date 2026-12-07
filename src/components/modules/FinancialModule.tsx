@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Upload, Download, FileSpreadsheet, FileDown, Edit3, RefreshCw, Globe2 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import {
   downloadFinancialTemplateExcel,
   exportPortfolioToExcel,
@@ -8,7 +7,15 @@ import {
   parseFinancialExcelFile,
 } from '../../lib/exports';
 import { convertToBaseCurrency, formatCurrency, formatDateTimeBR } from '../../lib/formatters';
+import { syncExchangeRatesInFirestore } from '../../lib/fxClient';
 import { useLanguage } from '../../lib/i18n';
+import {
+  archiveReportInFirestore,
+  formatReadableFirebaseError,
+  importFinancialRowsInFirestore,
+  saveExchangeRateInFirestore,
+  saveFinancialInFirestore,
+} from '../../lib/ppmService';
 import type { DashboardFilters, PortfolioSnapshot, Project, UserAccount } from '../../types/ppm';
 import { calculateFinancialMetrics, CURRENCIES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
@@ -104,9 +111,10 @@ export function FinancialModule({
     e.preventDefault();
     if (!editProject) return;
     try {
-      await apiFetch(`/api/financials/${editProject.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({
+      await saveFinancialInFirestore(
+        snapshot.organization.id,
+        editProject.id,
+        {
           currency: finForm.currency,
           budget: Number(finForm.budget) || 0,
           ytdBooked: Number(finForm.ytdBooked) || 0,
@@ -114,8 +122,9 @@ export function FinancialModule({
           remainingToCommit: Number(finForm.remainingToCommit) || 0,
           manualRemainingOverride: finForm.manualRemainingOverride,
           note: finForm.note || tr('Atualização financeira manual', 'Manual financial update'),
-        }),
-      });
+        },
+        user,
+      );
       await onRefresh();
       setEditProject(null);
       onNotify(
@@ -128,7 +137,7 @@ export function FinancialModule({
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error ? err.message : tr('Erro ao atualizar financeiro.', 'Failed to update financials.'),
+        formatReadableFirebaseError(err, tr('Erro ao atualizar financeiro.', 'Failed to update financials.')),
       );
     }
   };
@@ -151,12 +160,12 @@ export function FinancialModule({
   const handleSyncLiveRates = async () => {
     setSyncingFx(true);
     try {
-      const res = await apiFetch<{
-        ok: boolean;
-        updated: number;
-        source: string;
-        rateDate: string;
-      }>('/api/exchange-rates/sync', { method: 'POST' });
+      const res = await syncExchangeRatesInFirestore(
+        snapshot.organization.id,
+        baseCurrency,
+        snapshot.exchangeRates,
+        true,
+      );
       await onRefresh();
       onNotify(
         'success',
@@ -168,9 +177,10 @@ export function FinancialModule({
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error
-          ? err.message
-          : tr('Não foi possível sincronizar cotações ao vivo.', 'Failed to sync live market rates.'),
+        formatReadableFirebaseError(
+          err,
+          tr('Não foi possível sincronizar cotações ao vivo.', 'Failed to sync live market rates.'),
+        ),
       );
     } finally {
       setSyncingFx(false);
@@ -180,14 +190,16 @@ export function FinancialModule({
   const saveRate = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch('/api/exchange-rates', {
-        method: 'PUT',
-        body: JSON.stringify({ currency: rateCurrency, rateToBase: Number(rateValue) }),
-      });
+      await saveExchangeRateInFirestore(
+        snapshot.organization.id,
+        rateCurrency,
+        Number(rateValue),
+        user,
+      );
       await onRefresh();
       onNotify('success', tr(`Taxa ${rateCurrency} atualizada.`, `Rate ${rateCurrency} updated.`));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar câmbio.', 'Failed to save exchange rate.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar câmbio.', 'Failed to save exchange rate.')));
     }
   };
 
@@ -202,10 +214,12 @@ export function FinancialModule({
         onNotify('error', tr('Nenhuma linha válida encontrada na planilha.', 'No valid rows found in spreadsheet.'));
         return;
       }
-      const res = await apiFetch<{ updatedCount: number; errors: string[] }>('/api/financials/import', {
-        method: 'POST',
-        body: JSON.stringify({ rows }),
-      });
+      const res = await importFinancialRowsInFirestore(
+        snapshot.organization.id,
+        rows,
+        snapshot,
+        user,
+      );
       await onRefresh();
       onNotify(
         res.errors.length ? 'info' : 'success',
@@ -215,7 +229,7 @@ export function FinancialModule({
         ),
       );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao importar planilha.', 'Failed to import spreadsheet.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao importar planilha.', 'Failed to import spreadsheet.')));
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
@@ -359,17 +373,14 @@ export function FinancialModule({
                       lang,
                     });
                     try {
-                      await apiFetch('/api/reports/history', {
-                        method: 'POST',
-                        body: JSON.stringify(artifact),
-                      });
+                      await archiveReportInFirestore(snapshot.organization, artifact, user);
                       await onRefresh();
                     } catch {
                       // Non-blocking history write
                     }
                     onNotify('success', tr('Relatório Financeiro exportado em PDF.', 'Financial Report exported to PDF.'));
                   } catch (err) {
-                    onNotify('error', err instanceof Error ? err.message : tr('Erro ao exportar PDF.', 'Failed to export PDF.'));
+                    onNotify('error', formatReadableFirebaseError(err, tr('Erro ao exportar PDF.', 'Failed to export PDF.')));
                   }
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] dark:bg-sky-600 text-white text-xs font-semibold"

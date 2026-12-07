@@ -1,0 +1,603 @@
+{
+  "entities": {
+    "TestConnection": {
+      "title": "TestConnection",
+      "description": "Public read-only health check document for verifying Firestore connectivity at startup.",
+      "type": "object",
+      "properties": {
+        "status": { "type": "string", "maxLength": 32 }
+      }
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Platform administrator marker keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user session pointer storing active organization and environment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "activeOrgId": { "type": "string", "maxLength": 128 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "activeOrgId", "env", "updatedAt"]
+    },
+    "UserMembership": {
+      "title": "UserMembership",
+      "description": "Organization membership index scoped under a user's UID.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgCode": { "type": "string", "maxLength": 32 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "orgCode", "orgName", "env", "role", "active", "createdAt", "updatedAt"]
+    },
+    "OrgDirectoryEntry": {
+      "title": "OrgDirectoryEntry",
+      "description": "Lookup index mapping environment and organization code to organizationId without PII.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 32 },
+        "name": { "type": "string", "maxLength": 160 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "code", "name", "env", "ownerUid", "createdAt"]
+    },
+    "Organization": {
+      "title": "Organization",
+      "description": "Corporate tenant workspace with operating settings and dual visual identity branding.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "taxId": { "type": "string", "maxLength": 40 },
+        "segment": { "type": "string", "maxLength": 100 },
+        "baseCurrency": { "type": "string", "maxLength": 10 },
+        "currentPeriod": { "type": "string", "maxLength": 20 },
+        "onboardingCompleted": { "type": "boolean" },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clientCompanyName": { "type": "string", "maxLength": 160 },
+        "clientLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "clientLogoUpdatedAt": { "type": "string", "maxLength": 64 },
+        "managingCompanyName": { "type": "string", "maxLength": 160 },
+        "managingLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "managingLogoUpdatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "name", "baseCurrency", "currentPeriod", "onboardingCompleted", "env", "ownerUid", "createdAt", "updatedAt"]
+    },
+    "OrgMember": {
+      "title": "OrgMember",
+      "description": "Private member profile containing email and RBAC permissions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "active": { "type": "boolean" },
+        "canExport": { "type": "boolean" },
+        "unitIds": { "type": "array" },
+        "projectIds": { "type": "array" },
+        "lastAccess": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "uid", "name", "email", "role", "active", "canExport", "unitIds", "projectIds", "createdAt", "updatedAt"]
+    },
+    "OrgDirectoryMember": {
+      "title": "OrgDirectoryMember",
+      "description": "Non-PII directory record for selecting project managers and action owners.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "active": { "type": "boolean" },
+        "unitIds": { "type": "array" },
+        "projectIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "uid", "name", "role", "active", "unitIds", "projectIds", "createdAt", "updatedAt"]
+    },
+    "OrgInvite": {
+      "title": "OrgInvite",
+      "description": "Pending user invitation provisioned by an organization administrator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgCode": { "type": "string", "maxLength": 32 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "name": { "type": "string", "maxLength": 140 },
+        "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "canExport": { "type": "boolean" },
+        "unitIds": { "type": "array" },
+        "projectIds": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "orgCode", "orgName", "env", "email", "name", "role", "canExport", "unitIds", "projectIds", "active", "createdByUid", "createdAt"]
+    },
+    "Unit": {
+      "title": "Unit",
+      "description": "Business unit within an organization.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "responsibleName": { "type": "string", "maxLength": 140 },
+        "status": { "type": "string", "enum": ["Ativa", "Inativa"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "code", "name", "status", "createdAt", "updatedAt"]
+    },
+    "ExchangeRate": {
+      "title": "ExchangeRate",
+      "description": "Currency exchange rate relative to organization base currency.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 10 },
+        "rateToBase": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 140 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "currency", "rateToBase", "updatedBy", "updatedAt"]
+    },
+    "Program": {
+      "title": "Program",
+      "description": "Strategic program grouping projects.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "sponsor": { "type": "string", "maxLength": 140 },
+        "managerName": { "type": "string", "maxLength": 140 },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "expectedEndDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Planejado", "Em andamento", "Atenção", "Crítico", "Concluído", "Suspenso"] },
+        "approvedBudget": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "code", "name", "unitId", "status", "approvedBudget", "currency", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Portfolio project with soft-delete support for Trash recovery.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "programId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "managerName": { "type": "string", "maxLength": 140 },
+        "sponsor": { "type": "string", "maxLength": 140 },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "expectedEndDate": { "type": "string", "maxLength": 32 },
+        "approvedBudget": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "priority": { "type": "string", "enum": ["Baixa", "Média", "Alta", "Crítica"] },
+        "status": { "type": "string", "enum": ["Não iniciado", "No prazo", "Atenção", "Crítico", "Atrasado", "Concluído", "Suspenso"] },
+        "physicalProgress": { "type": "number" },
+        "financialProgress": { "type": "number" },
+        "archived": { "type": "boolean" },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "deletedById": { "type": "string", "maxLength": 128 },
+        "deletedByName": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "code", "name", "unitId", "status", "priority", "physicalProgress", "financialProgress", "archived", "createdAt", "updatedAt"]
+    },
+    "ProjectDeliverable": {
+      "title": "ProjectDeliverable",
+      "description": "Milestone or deliverable belonging to a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Pendente", "Em andamento", "Concluída", "Atrasada"] },
+        "ownerName": { "type": "string", "maxLength": 140 },
+        "completionPct": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "title", "status", "completionPct", "createdAt", "updatedAt"]
+    },
+    "ProjectRisk": {
+      "title": "ProjectRisk",
+      "description": "Risk entry belonging to a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "type": "string", "maxLength": 80 },
+        "probability": { "type": "string", "enum": ["Baixa", "Média", "Alta"] },
+        "impact": { "type": "string", "enum": ["Baixo", "Médio", "Alto"] },
+        "mitigationPlan": { "type": "string", "maxLength": 2000 },
+        "ownerName": { "type": "string", "maxLength": 140 },
+        "status": { "type": "string", "enum": ["Monitorado", "Ativo", "Mitigado", "Materializado"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "title", "status", "createdAt", "updatedAt"]
+    },
+    "WeeklyUpdate": {
+      "title": "WeeklyUpdate",
+      "description": "Weekly executive status report for a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referencePeriod": { "type": "string", "maxLength": 32 },
+        "referenceDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 40 },
+        "physicalProgress": { "type": "number" },
+        "financialProgress": { "type": "number" },
+        "activitiesDone": { "type": "string", "maxLength": 4000 },
+        "nextActivities": { "type": "string", "maxLength": 4000 },
+        "relevantFacts": { "type": "string", "maxLength": 4000 },
+        "difficulties": { "type": "string", "maxLength": 4000 },
+        "criticalPointsSummary": { "type": "string", "maxLength": 4000 },
+        "risksSummary": { "type": "string", "maxLength": 4000 },
+        "neededActions": { "type": "string", "maxLength": 4000 },
+        "decisionNeeds": { "type": "string", "maxLength": 4000 },
+        "updatedById": { "type": "string", "maxLength": 128 },
+        "updatedByName": { "type": "string", "maxLength": 140 },
+        "pmoComment": { "type": "string", "maxLength": 2000 },
+        "correctionRequested": { "type": "boolean" },
+        "correctionNote": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "referencePeriod", "status", "updatedById", "updatedByName", "createdAt", "updatedAt"]
+    },
+    "ExecutiveSummary": {
+      "title": "ExecutiveSummary",
+      "description": "Period-level executive summary authored by PMO.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referencePeriod": { "type": "string", "maxLength": 32 },
+        "mainEvents": { "type": "string", "maxLength": 4000 },
+        "keyAdvances": { "type": "string", "maxLength": 4000 },
+        "deviations": { "type": "string", "maxLength": 4000 },
+        "criticalProjectsNote": { "type": "string", "maxLength": 4000 },
+        "managementPriorities": { "type": "string", "maxLength": 4000 },
+        "boardInterventions": { "type": "string", "maxLength": 4000 },
+        "updatedByName": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "referencePeriod", "updatedByName", "createdAt", "updatedAt"]
+    },
+    "CriticalPoint": {
+      "title": "CriticalPoint",
+      "description": "Operational blocker or critical issue associated with a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "impact": { "type": "string", "maxLength": 2000 },
+        "responsibleName": { "type": "string", "maxLength": 140 },
+        "identifiedDate": { "type": "string", "maxLength": 32 },
+        "resolutionDeadline": { "type": "string", "maxLength": 32 },
+        "containmentAction": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Aberto", "Em mitigação", "Escalado", "Resolvido"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "unitId", "category", "description", "status", "createdAt", "updatedAt"]
+    },
+    "ActionPlan": {
+      "title": "ActionPlan",
+      "description": "Tracked action item within a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "responsibleId": { "type": "string", "maxLength": 128 },
+        "responsibleName": { "type": "string", "maxLength": 140 },
+        "priority": { "type": "string", "enum": ["Baixa", "Média", "Alta", "Crítica"] },
+        "openDate": { "type": "string", "maxLength": 32 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Não iniciada", "Em andamento", "Vencida", "Concluída", "Cancelada"] },
+        "completionPct": { "type": "number" },
+        "comments": { "type": "string", "maxLength": 2000 },
+        "evidence": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "code", "description", "projectId", "unitId", "status", "completionPct", "createdAt", "updatedAt"]
+    },
+    "ActionReprogramming": {
+      "title": "ActionReprogramming",
+      "description": "Due-date reprogramming history record for an action plan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "previousDueDate": { "type": "string", "maxLength": 32 },
+        "newDueDate": { "type": "string", "maxLength": 32 },
+        "justification": { "type": "string", "maxLength": 1000 },
+        "changedByName": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "actionId", "previousDueDate", "newDueDate", "justification", "changedByName", "createdAt"]
+    },
+    "BoardDecision": {
+      "title": "BoardDecision",
+      "description": "Executive decision request or deliberation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "justification": { "type": "string", "maxLength": 2000 },
+        "nonDecisionImpact": { "type": "string", "maxLength": 2000 },
+        "requesterName": { "type": "string", "maxLength": 140 },
+        "requestDate": { "type": "string", "maxLength": 32 },
+        "deliberationDeadline": { "type": "string", "maxLength": 32 },
+        "deciderName": { "type": "string", "maxLength": 140 },
+        "decisionTaken": { "type": "string", "maxLength": 2000 },
+        "decisionDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Pendente", "Aprovada", "Rejeitada", "Em andamento", "Concluída"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "description", "status", "createdAt", "updatedAt"]
+    },
+    "ProjectFinancial": {
+      "title": "ProjectFinancial",
+      "description": "Financial baseline and forecast metrics for a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "budget": { "type": "number" },
+        "ytdBooked": { "type": "number" },
+        "committed": { "type": "number" },
+        "remainingToCommit": { "type": "number" },
+        "manualRemainingOverride": { "type": "boolean" },
+        "forecast": { "type": "number" },
+        "expectedDeviation": { "type": "number" },
+        "updatedByName": { "type": "string", "maxLength": 140 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "currency", "budget", "ytdBooked", "committed", "remainingToCommit", "manualRemainingOverride", "forecast", "expectedDeviation", "updatedByName", "updatedAt"]
+    },
+    "FinancialHistoryEntry": {
+      "title": "FinancialHistoryEntry",
+      "description": "Immutable financial baseline change history entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "budget": { "type": "number" },
+        "ytdBooked": { "type": "number" },
+        "committed": { "type": "number" },
+        "remainingToCommit": { "type": "number" },
+        "forecast": { "type": "number" },
+        "expectedDeviation": { "type": "number" },
+        "source": { "type": "string", "enum": ["Manual", "Importação Excel", "Inicial"] },
+        "changedByName": { "type": "string", "maxLength": 140 },
+        "note": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "projectId", "currency", "budget", "forecast", "source", "changedByName", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit trail record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "maxLength": 140 },
+        "userRole": { "type": "string", "maxLength": 40 },
+        "actionType": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 80 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "entityLabel": { "type": "string", "maxLength": 240 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "previousValue": { "type": "string", "maxLength": 2000 },
+        "newValue": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "userId", "userName", "userRole", "actionType", "entityType", "entityId", "entityLabel", "details", "createdAt"]
+    },
+    "GeneratedReportRecord": {
+      "title": "GeneratedReportRecord",
+      "description": "Historical archived PDF report preserving the visual identity used at export time.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "documentCode": { "type": "string", "maxLength": 64 },
+        "reportType": { "type": "string", "maxLength": 64 },
+        "reportTitle": { "type": "string", "maxLength": 200 },
+        "referencePeriod": { "type": "string", "maxLength": 32 },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "unitLabel": { "type": "string", "maxLength": 160 },
+        "clientCompanyName": { "type": "string", "maxLength": 160 },
+        "clientLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "managingCompanyName": { "type": "string", "maxLength": 160 },
+        "managingLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "payloadJson": { "type": "string", "maxLength": 250000 },
+        "generatedById": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "generatedByName": { "type": "string", "maxLength": 140 },
+        "generatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "documentCode", "reportType", "reportTitle", "referencePeriod", "unitId", "unitLabel", "payloadJson", "generatedById", "generatedByName", "generatedAt", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/TestConnection" },
+      "description": "Startup Firestore connectivity probe."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Platform super-admin lookup."
+    },
+    "/userProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User's private active organization/environment pointer."
+    },
+    "/userMemberships/{userId}/orgs/{orgId}": {
+      "schema": { "$ref": "#/entities/UserMembership" },
+      "description": "List of organizations belonging to the authenticated user."
+    },
+    "/orgDirectory/{orgCodeKey}": {
+      "schema": { "$ref": "#/entities/OrgDirectoryEntry" },
+      "description": "Organization lookup by environment + code."
+    },
+    "/organizations/{orgId}": {
+      "schema": { "$ref": "#/entities/Organization" },
+      "description": "Tenant organization workspace configuration and branding."
+    },
+    "/organizations/{orgId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/OrgMember" },
+      "description": "Private member RBAC and email records."
+    },
+    "/organizations/{orgId}/directory/{memberUid}": {
+      "schema": { "$ref": "#/entities/OrgDirectoryMember" },
+      "description": "Non-PII directory of members for dropdown selection."
+    },
+    "/organizations/{orgId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/OrgInvite" },
+      "description": "Pending user invitations."
+    },
+    "/organizations/{orgId}/units/{unitId}": {
+      "schema": { "$ref": "#/entities/Unit" },
+      "description": "Organization business units."
+    },
+    "/organizations/{orgId}/exchangeRates/{currency}": {
+      "schema": { "$ref": "#/entities/ExchangeRate" },
+      "description": "Organization exchange rates."
+    },
+    "/organizations/{orgId}/programs/{programId}": {
+      "schema": { "$ref": "#/entities/Program" },
+      "description": "Organization programs."
+    },
+    "/organizations/{orgId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Organization projects including soft-deleted items in Trash."
+    },
+    "/organizations/{orgId}/deliverables/{deliverableId}": {
+      "schema": { "$ref": "#/entities/ProjectDeliverable" },
+      "description": "Project deliverables."
+    },
+    "/organizations/{orgId}/risks/{riskId}": {
+      "schema": { "$ref": "#/entities/ProjectRisk" },
+      "description": "Project risks."
+    },
+    "/organizations/{orgId}/weeklyUpdates/{updateId}": {
+      "schema": { "$ref": "#/entities/WeeklyUpdate" },
+      "description": "Weekly executive reports."
+    },
+    "/organizations/{orgId}/executiveSummaries/{periodKey}": {
+      "schema": { "$ref": "#/entities/ExecutiveSummary" },
+      "description": "Period executive summaries."
+    },
+    "/organizations/{orgId}/criticalPoints/{cpId}": {
+      "schema": { "$ref": "#/entities/CriticalPoint" },
+      "description": "Project critical points."
+    },
+    "/organizations/{orgId}/actions/{actionId}": {
+      "schema": { "$ref": "#/entities/ActionPlan" },
+      "description": "Project action plans."
+    },
+    "/organizations/{orgId}/actionReprogrammings/{reprogId}": {
+      "schema": { "$ref": "#/entities/ActionReprogramming" },
+      "description": "Action due-date reprogramming logs."
+    },
+    "/organizations/{orgId}/decisions/{decisionId}": {
+      "schema": { "$ref": "#/entities/BoardDecision" },
+      "description": "Executive board decisions."
+    },
+    "/organizations/{orgId}/financials/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectFinancial" },
+      "description": "Project financial metrics."
+    },
+    "/organizations/{orgId}/financialHistory/{entryId}": {
+      "schema": { "$ref": "#/entities/FinancialHistoryEntry" },
+      "description": "Immutable financial history logs."
+    },
+    "/organizations/{orgId}/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit trail entries."
+    },
+    "/organizations/{orgId}/generatedReports/{reportId}": {
+      "schema": { "$ref": "#/entities/GeneratedReportRecord" },
+      "description": "Archived PDF reports with frozen visual identity."
+    }
+  }
+}

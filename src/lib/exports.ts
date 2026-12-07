@@ -57,28 +57,62 @@ function generateDocumentCode(): string {
   return `DOC-${y}${m}${d}-${rand}`;
 }
 
-async function prepareLogoForPdf(dataUrl: string | undefined | null): Promise<PreparedPdfLogo | null> {
-  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+async function prepareLogoForPdf(logoUrl: string | undefined | null): Promise<PreparedPdfLogo | null> {
+  if (!logoUrl || typeof logoUrl !== 'string') {
     return null;
+  }
+  const trimmed = logoUrl.trim();
+  const isDataUrl = trimmed.startsWith('data:image/');
+  const isHttpUrl = /^https?:\/\//i.test(trimmed);
+  if (!isDataUrl && !isHttpUrl) {
+    return null;
+  }
+
+  let resolvedSrc = trimmed;
+  let objectUrlToRevoke: string | null = null;
+
+  if (isHttpUrl) {
+    try {
+      const resp = await fetch(trimmed, { mode: 'cors' });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        objectUrlToRevoke = URL.createObjectURL(blob);
+        resolvedSrc = objectUrlToRevoke;
+      }
+    } catch {
+      // Fall back to direct Image loading with crossOrigin='anonymous'
+    }
   }
 
   return new Promise((resolve) => {
     const img = new Image();
-    const timeout = window.setTimeout(() => resolve(null), 4000);
+    if (isHttpUrl && !objectUrlToRevoke) {
+      img.crossOrigin = 'anonymous';
+    }
+    const cleanup = () => {
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      }
+    };
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, 6000);
 
     img.onload = () => {
       window.clearTimeout(timeout);
       const naturalW = img.naturalWidth || img.width || 300;
       const naturalH = img.naturalHeight || img.height || 120;
       if (naturalW <= 0 || naturalH <= 0) {
+        cleanup();
         resolve(null);
         return;
       }
 
-      // JPEG nativo pode ir direto para o PDF sem perda; PNG e SVG são rasterizados em canvas preservando transparência
-      if (dataUrl.startsWith('data:image/jpeg;base64,')) {
+      if (trimmed.startsWith('data:image/jpeg;base64,')) {
+        cleanup();
         resolve({
-          dataUrl,
+          dataUrl: trimmed,
           format: 'JPEG',
           width: naturalW,
           height: naturalH,
@@ -96,9 +130,10 @@ async function prepareLogoForPdf(dataUrl: string | undefined | null): Promise<Pr
         canvas.height = canvasH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
+          cleanup();
           resolve(
-            dataUrl.startsWith('data:image/png;base64,')
-              ? { dataUrl, format: 'PNG', width: naturalW, height: naturalH }
+            trimmed.startsWith('data:image/png;base64,')
+              ? { dataUrl: trimmed, format: 'PNG', width: naturalW, height: naturalH }
               : null,
           );
           return;
@@ -106,6 +141,7 @@ async function prepareLogoForPdf(dataUrl: string | undefined | null): Promise<Pr
         ctx.clearRect(0, 0, canvasW, canvasH);
         ctx.drawImage(img, 0, 0, canvasW, canvasH);
         const pngDataUrl = canvas.toDataURL('image/png');
+        cleanup();
         resolve({
           dataUrl: pngDataUrl,
           format: 'PNG',
@@ -113,9 +149,10 @@ async function prepareLogoForPdf(dataUrl: string | undefined | null): Promise<Pr
           height: naturalH,
         });
       } catch {
+        cleanup();
         resolve(
-          dataUrl.startsWith('data:image/png;base64,')
-            ? { dataUrl, format: 'PNG', width: naturalW, height: naturalH }
+          trimmed.startsWith('data:image/png;base64,')
+            ? { dataUrl: trimmed, format: 'PNG', width: naturalW, height: naturalH }
             : null,
         );
       }
@@ -123,10 +160,11 @@ async function prepareLogoForPdf(dataUrl: string | undefined | null): Promise<Pr
 
     img.onerror = () => {
       window.clearTimeout(timeout);
+      cleanup();
       resolve(null);
     };
 
-    img.src = dataUrl;
+    img.src = resolvedSrc;
   });
 }
 

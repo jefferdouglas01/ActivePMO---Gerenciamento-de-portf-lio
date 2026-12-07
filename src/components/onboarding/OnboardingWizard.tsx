@@ -1,17 +1,28 @@
 import React, { useState } from 'react';
 import { Check, ChevronRight, Building2, Network, Users, Shield, FolderKanban } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { useLanguage } from '../../lib/i18n';
-import type { PortfolioSnapshot, UserRole } from '../../types/ppm';
+import {
+  createOrgUserInFirestore,
+  createProgramInFirestore,
+  createProjectInFirestore,
+  createUnitInFirestore,
+  formatReadableFirebaseError,
+  updateOrganizationSettings,
+} from '../../lib/ppmService';
+import type { AppEnvironment, PortfolioSnapshot, UserAccount, UserRole } from '../../types/ppm';
 import { CURRENCIES } from '../../types/ppm';
 
 export function OnboardingWizard({
   snapshot,
+  user,
+  env,
   onRefresh,
   onNotify,
   onComplete,
 }: {
   snapshot: PortfolioSnapshot;
+  user: UserAccount;
+  env: AppEnvironment;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
   onComplete: () => void;
@@ -53,21 +64,22 @@ export function OnboardingWizard({
   const saveCompany = async () => {
     setSaving(true);
     try {
-      await apiFetch('/api/organization', {
-        method: 'PATCH',
-        body: JSON.stringify({
+      await updateOrganizationSettings(
+        snapshot.organization.id,
+        {
           name: orgName,
           taxId,
           segment,
           baseCurrency,
           currentPeriod,
-        }),
-      });
+        },
+        user,
+      );
       await onRefresh();
       onNotify('success', tr('Dados da empresa salvos.', 'Company profile saved.'));
       setStep(2);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar empresa.', 'Failed to save company.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar empresa.', 'Failed to save company.')));
     } finally {
       setSaving(false);
     }
@@ -77,15 +89,17 @@ export function OnboardingWizard({
     e.preventDefault();
     setSaving(true);
     try {
-      const created = await apiFetch<{ id: string }>('/api/units', {
-        method: 'POST',
-        body: JSON.stringify({
+      const created = await createUnitInFirestore(
+        snapshot.organization.id,
+        {
           code: unitCode,
           name: unitName,
           responsibleName: unitResp,
           status: 'Ativa',
-        }),
-      });
+        },
+        snapshot.units,
+        user,
+      );
       setUnitCode('');
       setUnitName('');
       setUnitResp('');
@@ -94,7 +108,7 @@ export function OnboardingWizard({
       await onRefresh();
       onNotify('success', tr('Unidade cadastrada com sucesso.', 'Business unit created.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao cadastrar unidade.', 'Failed to create unit.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao cadastrar unidade.', 'Failed to create unit.')));
     } finally {
       setSaving(false);
     }
@@ -104,25 +118,30 @@ export function OnboardingWizard({
     e.preventDefault();
     setSaving(true);
     try {
-      await apiFetch('/api/users', {
-        method: 'POST',
-        body: JSON.stringify({
+      const res = await createOrgUserInFirestore(
+        snapshot.organization,
+        env,
+        {
           name: usrName,
           email: usrEmail,
           password: usrPass,
           role: usrRole,
           unitIds: usrUnits,
           canExport: true,
-        }),
-      });
+        },
+        user,
+      );
       setUsrName('');
       setUsrEmail('');
       setUsrPass('');
       setUsrUnits([]);
       await onRefresh();
-      onNotify('success', tr('Usuário cadastrado com perfil atribuído.', 'User created with assigned role.'));
+      onNotify(
+        res.warning ? 'info' : 'success',
+        res.warning || tr('Usuário cadastrado com perfil atribuído.', 'User created with assigned role.'),
+      );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao cadastrar usuário.', 'Failed to create user.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao cadastrar usuário.', 'Failed to create user.')));
     } finally {
       setSaving(false);
     }
@@ -132,23 +151,25 @@ export function OnboardingWizard({
     e.preventDefault();
     setSaving(true);
     try {
-      const created = await apiFetch<{ id: string }>('/api/programs', {
-        method: 'POST',
-        body: JSON.stringify({
+      const created = await createProgramInFirestore(
+        snapshot.organization.id,
+        {
           code: progCode,
           name: progName,
           unitId: progUnitId || snapshot.units[0]?.id,
           status: 'Em andamento',
           currency: baseCurrency,
-        }),
-      });
+        },
+        snapshot.programs,
+        user,
+      );
       setProgCode('');
       setProgName('');
       setPrjProgramId(created.id);
       await onRefresh();
       onNotify('success', tr('Programa criado.', 'Program created.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao criar programa.', 'Failed to create program.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao criar programa.', 'Failed to create program.')));
     } finally {
       setSaving(false);
     }
@@ -158,9 +179,9 @@ export function OnboardingWizard({
     e.preventDefault();
     setSaving(true);
     try {
-      await apiFetch('/api/projects', {
-        method: 'POST',
-        body: JSON.stringify({
+      await createProjectInFirestore(
+        snapshot.organization.id,
+        {
           code: prjCode,
           name: prjName,
           unitId: prjUnitId || snapshot.units[0]?.id,
@@ -168,15 +189,17 @@ export function OnboardingWizard({
           approvedBudget: Number(prjBudget) || 0,
           currency: baseCurrency,
           status: 'No prazo',
-        }),
-      });
+        },
+        snapshot.projects,
+        user,
+      );
       setPrjCode('');
       setPrjName('');
       setPrjBudget('');
       await onRefresh();
       onNotify('success', tr('Projeto cadastrado no portfólio.', 'Project added to portfolio.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao cadastrar projeto.', 'Failed to create project.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao cadastrar projeto.', 'Failed to create project.')));
     } finally {
       setSaving(false);
     }
@@ -185,14 +208,11 @@ export function OnboardingWizard({
   const finishWizard = async () => {
     setSaving(true);
     try {
-      await apiFetch('/api/organization', {
-        method: 'PATCH',
-        body: JSON.stringify({ onboardingCompleted: true }),
-      });
+      await updateOrganizationSettings(snapshot.organization.id, { onboardingCompleted: true }, user);
       await onRefresh();
       onComplete();
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao concluir assistente.', 'Failed to complete setup.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao concluir assistente.', 'Failed to complete setup.')));
     } finally {
       setSaving(false);
     }

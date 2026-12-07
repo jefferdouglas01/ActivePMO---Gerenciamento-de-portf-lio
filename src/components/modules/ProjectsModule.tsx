@@ -1,8 +1,16 @@
 import React, { useState } from 'react';
 import { Plus, ArrowLeft, Archive, Trash2, Edit3, CheckCircle2 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { formatCurrency, formatDateBR, formatDateTimeBR, getStatusBadgeClass } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
+import {
+  createDeliverableInFirestore,
+  createProjectInFirestore,
+  createRiskInFirestore,
+  formatReadableFirebaseError,
+  softDeleteProjectInFirestore,
+  updateDeliverableInFirestore,
+  updateProjectInFirestore,
+} from '../../lib/ppmService';
 import type { PortfolioSnapshot, Project, ProjectPriority, ProjectStatus, UserAccount } from '../../types/ppm';
 import { CURRENCIES, PROJECT_STATUSES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
@@ -128,22 +136,27 @@ export function ProjectsModule({
         financialProgress: Number(form.financialProgress) || 0,
       };
       if (editing) {
-        await apiFetch(`/api/projects/${editing.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        });
+        await updateProjectInFirestore(
+          snapshot.organization.id,
+          editing.id,
+          payload,
+          snapshot.projects,
+          user,
+        );
         onNotify('success', tr('Projeto atualizado com sucesso.', 'Project updated successfully.'));
       } else {
-        await apiFetch('/api/projects', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        await createProjectInFirestore(
+          snapshot.organization.id,
+          payload,
+          snapshot.projects,
+          user,
+        );
         onNotify('success', tr('Projeto cadastrado com sucesso.', 'Project created successfully.'));
       }
       await onRefresh();
       setModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar projeto.', 'Error saving project.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar projeto.', 'Error saving project.')));
     } finally {
       setSaving(false);
     }
@@ -151,10 +164,13 @@ export function ProjectsModule({
 
   const toggleArchive = async (p: Project) => {
     try {
-      await apiFetch(`/api/projects/${p.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ archived: !p.archived }),
-      });
+      await updateProjectInFirestore(
+        snapshot.organization.id,
+        p.id,
+        { archived: !p.archived },
+        snapshot.projects,
+        user,
+      );
       await onRefresh();
       onNotify(
         'success',
@@ -163,7 +179,7 @@ export function ProjectsModule({
           : tr('Projeto arquivado.', 'Project archived.'),
       );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao arquivar projeto.', 'Error archiving project.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao arquivar projeto.', 'Error archiving project.')));
     }
   };
 
@@ -171,7 +187,7 @@ export function ProjectsModule({
     if (!trashTarget) return;
     setTrashing(true);
     try {
-      await apiFetch(`/api/projects/${trashTarget.id}`, { method: 'DELETE' });
+      await softDeleteProjectInFirestore(snapshot.organization.id, trashTarget, user);
       if (selectedProjectId === trashTarget.id) onSelectProject(null);
       setTrashTarget(null);
       await onRefresh();
@@ -185,7 +201,7 @@ export function ProjectsModule({
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error ? err.message : tr('Erro ao enviar projeto para a Lixeira.', 'Error moving project to Trash.'),
+        formatReadableFirebaseError(err, tr('Erro ao enviar projeto para a Lixeira.', 'Error moving project to Trash.')),
       );
     } finally {
       setTrashing(false);
@@ -755,52 +771,47 @@ function ProjectDetailPage({
   const addDeliverable = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch(`/api/projects/${project.id}/deliverables`, {
-        method: 'POST',
-        body: JSON.stringify({ title: delTitle, dueDate: delDue, status: 'Em andamento' }),
+      await createDeliverableInFirestore(snapshot.organization.id, project.id, {
+        title: delTitle,
+        dueDate: delDue,
+        status: 'Em andamento',
       });
       setDelTitle('');
       setDelDue('');
       await onRefresh();
       onNotify('success', tr('Entrega adicionada.', 'Deliverable added.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao adicionar entrega.', 'Error adding deliverable.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao adicionar entrega.', 'Error adding deliverable.')));
     }
   };
 
   const toggleDeliverableDone = async (id: string, currentStatus: string) => {
     try {
-      await apiFetch(`/api/deliverables/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          status: currentStatus === 'Concluída' ? 'Em andamento' : 'Concluída',
-          completionPct: currentStatus === 'Concluída' ? 50 : 100,
-        }),
+      await updateDeliverableInFirestore(snapshot.organization.id, id, {
+        status: currentStatus === 'Concluída' ? 'Em andamento' : 'Concluída',
+        completionPct: currentStatus === 'Concluída' ? 50 : 100,
       });
       await onRefresh();
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao atualizar entrega.', 'Error updating deliverable.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao atualizar entrega.', 'Error updating deliverable.')));
     }
   };
 
   const addRisk = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch(`/api/projects/${project.id}/risks`, {
-        method: 'POST',
-        body: JSON.stringify({
-          title: rskTitle,
-          mitigationPlan: rskMitigation,
-          probability: 'Média',
-          impact: 'Alto',
-        }),
+      await createRiskInFirestore(snapshot.organization.id, project.id, {
+        title: rskTitle,
+        mitigationPlan: rskMitigation,
+        probability: 'Média',
+        impact: 'Alto',
       });
       setRskTitle('');
       setRskMitigation('');
       await onRefresh();
       onNotify('success', tr('Risco registrado.', 'Risk recorded.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao registrar risco.', 'Error recording risk.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao registrar risco.', 'Error recording risk.')));
     }
   };
 

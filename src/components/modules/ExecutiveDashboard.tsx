@@ -9,8 +9,13 @@ import {
   FolderKanban,
   ArrowUpRight,
 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { exportPortfolioToExcel, exportPortfolioToPDF } from '../../lib/exports';
+import {
+  archiveReportInFirestore,
+  formatReadableFirebaseError,
+  saveExecutiveSummaryInFirestore,
+  updateDecisionInFirestore,
+} from '../../lib/ppmService';
 import {
   convertToBaseCurrency,
   filterProjects,
@@ -148,18 +153,19 @@ export function ExecutiveDashboard({
     e.preventDefault();
     setSavingExec(true);
     try {
-      await apiFetch('/api/executive-summaries', {
-        method: 'PUT',
-        body: JSON.stringify({
+      await saveExecutiveSummaryInFirestore(
+        snapshot.organization.id,
+        {
           referencePeriod: filters.referencePeriod,
           ...execForm,
-        }),
-      });
+        },
+        user,
+      );
       await onRefresh();
       setExecModalOpen(false);
       onNotify('success', tr('Resumo executivo atualizado.', 'Executive summary updated.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar resumo executivo.', 'Failed to save summary.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar resumo executivo.', 'Failed to save summary.')));
     } finally {
       setSavingExec(false);
     }
@@ -182,18 +188,15 @@ export function ExecutiveDashboard({
     if (!decModal) return;
     setDecSaving(true);
     try {
-      await apiFetch(`/api/decisions/${decModal.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          status: decStatus,
-          decisionTaken: decTaken,
-        }),
+      await updateDecisionInFirestore(snapshot.organization.id, decModal.id, {
+        status: decStatus,
+        decisionTaken: decTaken,
       });
       await onRefresh();
       setDecModal(null);
       onNotify('success', tr('Deliberação registrada.', 'Decision recorded.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao registrar decisão.', 'Failed to save decision.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao registrar decisão.', 'Failed to save decision.')));
     } finally {
       setDecSaving(false);
     }
@@ -210,17 +213,14 @@ export function ExecutiveDashboard({
         lang,
       });
       try {
-        await apiFetch('/api/reports/history', {
-          method: 'POST',
-          body: JSON.stringify(artifact),
-        });
+        await archiveReportInFirestore(snapshot.organization, artifact, user);
         await onRefresh();
       } catch {
         // Histórico secundário não bloqueia o download do PDF já gerado
       }
       onNotify('success', tr('Relatório PDF gerado com os filtros ativos.', 'PDF report generated with active filters.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao gerar PDF.', 'Failed to generate PDF.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao gerar PDF.', 'Failed to generate PDF.')));
     }
   };
 

@@ -1,8 +1,13 @@
 import React, { useState } from 'react';
 import { Plus, Edit3, Trash2 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { convertToBaseCurrency, formatCurrency, formatDateBR, getStatusBadgeClass } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
+import {
+  createProgramInFirestore,
+  deleteProgramInFirestore,
+  formatReadableFirebaseError,
+  updateProgramInFirestore,
+} from '../../lib/ppmService';
 import type { PortfolioSnapshot, Program, ProgramStatus, UserAccount } from '../../types/ppm';
 import { CURRENCIES, PROGRAM_STATUSES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
@@ -96,16 +101,22 @@ export function ProgramsModule({
     try {
       const payload = { ...form, approvedBudget: Number(form.approvedBudget) || 0 };
       if (editing) {
-        await apiFetch(`/api/programs/${editing.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+        await updateProgramInFirestore(
+          snapshot.organization.id,
+          editing.id,
+          payload,
+          snapshot.programs,
+          user,
+        );
         onNotify('success', tr('Programa atualizado.', 'Program updated.'));
       } else {
-        await apiFetch('/api/programs', { method: 'POST', body: JSON.stringify(payload) });
+        await createProgramInFirestore(snapshot.organization.id, payload, snapshot.programs, user);
         onNotify('success', tr('Programa cadastrado.', 'Program created.'));
       }
       await onRefresh();
       setModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar programa.', 'Failed to save program.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar programa.', 'Failed to save program.')));
     } finally {
       setSaving(false);
     }
@@ -113,7 +124,7 @@ export function ProgramsModule({
 
   const handleDelete = async (p: Program) => {
     try {
-      await apiFetch(`/api/programs/${p.id}`, { method: 'DELETE' });
+      await deleteProgramInFirestore(snapshot.organization.id, p, snapshot.projects, user);
       await onRefresh();
       onNotify(
         'success',
@@ -123,7 +134,7 @@ export function ProgramsModule({
         ),
       );
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao remover programa.', 'Failed to delete program.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao remover programa.', 'Failed to delete program.')));
     }
   };
 

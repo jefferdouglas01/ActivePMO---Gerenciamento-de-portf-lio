@@ -1,8 +1,18 @@
 import React, { useState } from 'react';
 import { Plus, CalendarClock, CheckCircle2, Edit3, Trash2 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { formatDateBR, getStatusBadgeClass } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
+import {
+  createActionInFirestore,
+  createCriticalPointInFirestore,
+  createDecisionInFirestore,
+  deleteActionInFirestore,
+  deleteCriticalPointInFirestore,
+  formatReadableFirebaseError,
+  updateActionInFirestore,
+  updateCriticalPointInFirestore,
+  updateDecisionInFirestore,
+} from '../../lib/ppmService';
 import type {
   ActionPlan,
   ActionStatus,
@@ -114,51 +124,57 @@ export function ActionPlanModule({
     e.preventDefault();
     try {
       if (editing) {
-        await apiFetch(`/api/actions/${editing.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({
+        await updateActionInFirestore(
+          snapshot.organization.id,
+          editing,
+          {
             ...form,
             completionPct: Number(form.completionPct) || 0,
-          }),
-        });
+          },
+          user,
+        );
         onNotify('success', tr('Ação atualizada.', 'Action updated.'));
       } else {
-        await apiFetch('/api/actions', {
-          method: 'POST',
-          body: JSON.stringify({
+        await createActionInFirestore(
+          snapshot.organization.id,
+          {
             ...form,
             completionPct: Number(form.completionPct) || 0,
-          }),
-        });
+          },
+          snapshot,
+          user,
+        );
         onNotify('success', tr('Ação cadastrada.', 'Action created.'));
       }
       await onRefresh();
       setModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar ação.', 'Failed to save action.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar ação.', 'Failed to save action.')));
     }
   };
 
   const completeAction = async (a: ActionPlan) => {
     try {
-      await apiFetch(`/api/actions/${a.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: 'Concluída', completionPct: 100 }),
-      });
+      await updateActionInFirestore(
+        snapshot.organization.id,
+        a,
+        { status: 'Concluída', completionPct: 100 },
+        user,
+      );
       await onRefresh();
       onNotify('success', tr(`Ação ${a.code} concluída.`, `Action ${a.code} completed.`));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao concluir ação.', 'Failed to complete action.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao concluir ação.', 'Failed to complete action.')));
     }
   };
 
   const deleteAction = async (id: string) => {
     try {
-      await apiFetch(`/api/actions/${id}`, { method: 'DELETE' });
+      await deleteActionInFirestore(snapshot.organization.id, id);
       await onRefresh();
       onNotify('success', tr('Ação removida.', 'Action deleted.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao excluir.', 'Failed to delete action.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao excluir.', 'Failed to delete action.')));
     }
   };
 
@@ -557,32 +573,26 @@ export function CriticalPointsModule({
     e.preventDefault();
     try {
       if (editing) {
-        await apiFetch(`/api/critical-points/${editing.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify(form),
-        });
+        await updateCriticalPointInFirestore(snapshot.organization.id, editing.id, form);
         onNotify('success', tr('Ponto crítico atualizado.', 'Critical point updated.'));
       } else {
-        await apiFetch('/api/critical-points', {
-          method: 'POST',
-          body: JSON.stringify(form),
-        });
+        await createCriticalPointInFirestore(snapshot.organization.id, form, snapshot, user);
         onNotify('success', tr('Ponto crítico registrado.', 'Critical point created.'));
       }
       await onRefresh();
       setModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar ponto crítico.', 'Failed to save critical point.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar ponto crítico.', 'Failed to save critical point.')));
     }
   };
 
   const deletePoint = async (id: string) => {
     try {
-      await apiFetch(`/api/critical-points/${id}`, { method: 'DELETE' });
+      await deleteCriticalPointInFirestore(snapshot.organization.id, id);
       await onRefresh();
       onNotify('success', tr('Ponto crítico removido.', 'Critical point deleted.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao excluir.', 'Failed to delete.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao excluir.', 'Failed to delete.')));
     }
   };
 
@@ -883,22 +893,16 @@ export function DecisionsModule({
     e.preventDefault();
     try {
       if (editing) {
-        await apiFetch(`/api/decisions/${editing.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify(form),
-        });
+        await updateDecisionInFirestore(snapshot.organization.id, editing.id, form);
         onNotify('success', tr('Decisão atualizada.', 'Decision updated.'));
       } else {
-        await apiFetch('/api/decisions', {
-          method: 'POST',
-          body: JSON.stringify(form),
-        });
+        await createDecisionInFirestore(snapshot.organization.id, form, user);
         onNotify('success', tr('Solicitação de decisão registrada.', 'Decision request recorded.'));
       }
       await onRefresh();
       setModalOpen(false);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao salvar decisão.', 'Failed to save decision.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar decisão.', 'Failed to save decision.')));
     }
   };
 

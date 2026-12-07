@@ -1,0 +1,1057 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Primitive Helpers
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isBoundedStringArray(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || (val[0] is string && val[0].size() <= 128));
+    }
+
+    function isEnv(val) {
+      return val is string && (val == 'TEST' || val == 'OFFICIAL');
+    }
+
+    function isRole(val) {
+      return val is string && (val == 'ADMINISTRATIVO' || val == 'USUÁRIO' || val == 'VISUALIZADOR');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'jdsd38@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // =========================================================================
+    // Tenant Membership & RBAC Helpers
+    // =========================================================================
+    function orgPath(orgId) {
+      return /databases/$(database)/documents/organizations/$(orgId);
+    }
+
+    function memberPath(orgId, uid) {
+      return /databases/$(database)/documents/organizations/$(orgId)/members/$(uid);
+    }
+
+    function isOrgOwner(orgId) {
+      return isVerifiedUser() && exists(orgPath(orgId)) && get(orgPath(orgId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isOrgMember(orgId) {
+      return isVerifiedUser() &&
+        exists(memberPath(orgId, request.auth.uid)) &&
+        get(memberPath(orgId, request.auth.uid)).data.active == true;
+    }
+
+    function isOrgAdmin(orgId) {
+      return isOrgMember(orgId) && get(memberPath(orgId, request.auth.uid)).data.role == 'ADMINISTRATIVO';
+    }
+
+    function isOrgEditor(orgId) {
+      return isOrgMember(orgId) && (
+        get(memberPath(orgId, request.auth.uid)).data.role == 'ADMINISTRATIVO' ||
+        get(memberPath(orgId, request.auth.uid)).data.role == 'USUÁRIO'
+      );
+    }
+
+    function isOrgExporter(orgId) {
+      return isOrgMember(orgId) && (
+        get(memberPath(orgId, request.auth.uid)).data.role == 'ADMINISTRATIVO' ||
+        get(memberPath(orgId, request.auth.uid)).data.canExport == true
+      );
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'activeOrgId', 'env', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'activeOrgId', 'env', 'updatedAt']) &&
+        isValidId(data.uid) && data.uid == userId &&
+        data.activeOrgId is string && data.activeOrgId.size() <= 128 &&
+        isEnv(data.env) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserMembership(data, orgId) {
+      return data.keys().hasAll(['organizationId', 'orgCode', 'orgName', 'env', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['organizationId', 'orgCode', 'orgName', 'env', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.orgCode, 1, 32) &&
+        isValidString(data.orgName, 1, 160) &&
+        isEnv(data.env) &&
+        isRole(data.role) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrgDirectory(data) {
+      return data.keys().hasAll(['organizationId', 'code', 'name', 'env', 'ownerUid', 'createdAt']) &&
+        data.keys().hasOnly(['organizationId', 'code', 'name', 'env', 'ownerUid', 'createdAt']) &&
+        isValidId(data.organizationId) &&
+        isValidString(data.code, 2, 32) &&
+        isValidString(data.name, 2, 160) &&
+        isEnv(data.env) &&
+        isValidId(data.ownerUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrganization(data, orgId) {
+      return data.keys().hasAll(['id', 'code', 'name', 'baseCurrency', 'currentPeriod', 'onboardingCompleted', 'env', 'ownerUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'code', 'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod',
+          'onboardingCompleted', 'env', 'ownerUid',
+          'clientCompanyName', 'clientLogoDataUrl', 'clientLogoUpdatedAt',
+          'managingCompanyName', 'managingLogoDataUrl', 'managingLogoUpdatedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == orgId &&
+        isValidString(data.code, 2, 32) &&
+        isValidString(data.name, 2, 160) &&
+        isOptionalString(data, 'taxId', 40) &&
+        isOptionalString(data, 'segment', 100) &&
+        isValidString(data.baseCurrency, 3, 10) &&
+        isValidString(data.currentPeriod, 2, 20) &&
+        data.onboardingCompleted is bool &&
+        isEnv(data.env) &&
+        isValidId(data.ownerUid) &&
+        isOptionalString(data, 'clientCompanyName', 160) &&
+        isOptionalString(data, 'clientLogoDataUrl', 65536) &&
+        isOptionalString(data, 'clientLogoUpdatedAt', 64) &&
+        isOptionalString(data, 'managingCompanyName', 160) &&
+        isOptionalString(data, 'managingLogoDataUrl', 65536) &&
+        isOptionalString(data, 'managingLogoUpdatedAt', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, orgId, memberUid) {
+      return data.keys().hasAll(['id', 'organizationId', 'uid', 'name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'uid', 'name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'lastAccess', 'inviteId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.uid) && data.uid == memberUid &&
+        isValidString(data.name, 1, 140) &&
+        isValidString(data.email, 3, 160) &&
+        isRole(data.role) &&
+        data.active is bool &&
+        data.canExport is bool &&
+        isBoundedStringArray(data.unitIds, 50) &&
+        isBoundedStringArray(data.projectIds, 200) &&
+        isOptionalString(data, 'lastAccess', 64) &&
+        isOptionalString(data, 'inviteId', 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDirectoryMember(data, orgId, memberUid) {
+      return data.keys().hasAll(['id', 'organizationId', 'uid', 'name', 'role', 'active', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'uid', 'name', 'role', 'active', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.uid) && data.uid == memberUid &&
+        isValidString(data.name, 1, 140) &&
+        isRole(data.role) &&
+        data.active is bool &&
+        isBoundedStringArray(data.unitIds, 50) &&
+        isBoundedStringArray(data.projectIds, 200) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(data, orgId, inviteId) {
+      return data.keys().hasAll(['id', 'organizationId', 'orgCode', 'orgName', 'env', 'email', 'name', 'role', 'canExport', 'unitIds', 'projectIds', 'active', 'createdByUid', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'orgCode', 'orgName', 'env', 'email', 'name', 'role', 'canExport', 'unitIds', 'projectIds', 'active', 'createdByUid', 'createdAt']) &&
+        isValidId(data.id) && data.id == inviteId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.orgCode, 1, 32) &&
+        isValidString(data.orgName, 1, 160) &&
+        isEnv(data.env) &&
+        isValidString(data.email, 3, 160) &&
+        isValidString(data.name, 1, 140) &&
+        isRole(data.role) &&
+        data.canExport is bool &&
+        isBoundedStringArray(data.unitIds, 50) &&
+        isBoundedStringArray(data.projectIds, 200) &&
+        data.active is bool &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUnit(data, orgId, unitId) {
+      return data.keys().hasAll(['id', 'organizationId', 'code', 'name', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'code', 'name', 'description', 'responsibleName', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == unitId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.code, 1, 32) &&
+        isValidString(data.name, 1, 140) &&
+        isOptionalString(data, 'description', 1000) &&
+        isOptionalString(data, 'responsibleName', 140) &&
+        data.status is string && (data.status == 'Ativa' || data.status == 'Inativa') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExchangeRate(data, orgId, currency) {
+      return data.keys().hasAll(['id', 'organizationId', 'currency', 'rateToBase', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'currency', 'rateToBase', 'updatedBy', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.currency, 3, 10) && data.currency == currency &&
+        (data.rateToBase is int || data.rateToBase is float) && data.rateToBase > 0 &&
+        isValidString(data.updatedBy, 1, 140) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProgram(data, orgId, programId) {
+      return data.keys().hasAll(['id', 'organizationId', 'code', 'name', 'unitId', 'status', 'approvedBudget', 'currency', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'code', 'name', 'description', 'unitId', 'sponsor',
+          'managerName', 'startDate', 'expectedEndDate', 'status', 'approvedBudget',
+          'currency', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == programId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.code, 1, 32) &&
+        isValidString(data.name, 1, 160) &&
+        isOptionalString(data, 'description', 2000) &&
+        isValidId(data.unitId) &&
+        isOptionalString(data, 'sponsor', 140) &&
+        isOptionalString(data, 'managerName', 140) &&
+        isOptionalString(data, 'startDate', 32) &&
+        isOptionalString(data, 'expectedEndDate', 32) &&
+        isValidString(data.status, 1, 40) &&
+        (data.approvedBudget is int || data.approvedBudget is float) && data.approvedBudget >= 0 &&
+        isValidString(data.currency, 3, 10) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, orgId, projectId) {
+      return data.keys().hasAll(['id', 'organizationId', 'code', 'name', 'unitId', 'status', 'priority', 'physicalProgress', 'financialProgress', 'archived', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'code', 'name', 'unitId', 'programId', 'description',
+          'managerId', 'managerName', 'sponsor', 'startDate', 'expectedEndDate',
+          'approvedBudget', 'currency', 'priority', 'status', 'physicalProgress',
+          'financialProgress', 'archived', 'deletedAt', 'deletedById', 'deletedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == projectId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.code, 1, 32) &&
+        isValidString(data.name, 1, 200) &&
+        isValidId(data.unitId) &&
+        isOptionalString(data, 'programId', 128) &&
+        isOptionalString(data, 'description', 4000) &&
+        isOptionalString(data, 'managerId', 128) &&
+        isOptionalString(data, 'managerName', 140) &&
+        isOptionalString(data, 'sponsor', 140) &&
+        isOptionalString(data, 'startDate', 32) &&
+        isOptionalString(data, 'expectedEndDate', 32) &&
+        (!('approvedBudget' in data) || ((data.approvedBudget is int || data.approvedBudget is float) && data.approvedBudget >= 0)) &&
+        isOptionalString(data, 'currency', 10) &&
+        isValidString(data.priority, 1, 30) &&
+        isValidString(data.status, 1, 40) &&
+        (data.physicalProgress is int || data.physicalProgress is float) && data.physicalProgress >= 0 && data.physicalProgress <= 100 &&
+        (data.financialProgress is int || data.financialProgress is float) && data.financialProgress >= 0 && data.financialProgress <= 100 &&
+        data.archived is bool &&
+        isOptionalString(data, 'deletedAt', 64) &&
+        isOptionalString(data, 'deletedById', 128) &&
+        isOptionalString(data, 'deletedByName', 140) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeliverable(data, orgId, deliverableId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'title', 'status', 'completionPct', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'projectId', 'title', 'dueDate', 'status', 'ownerName', 'completionPct', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == deliverableId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidString(data.title, 1, 240) &&
+        isOptionalString(data, 'dueDate', 32) &&
+        isValidString(data.status, 1, 40) &&
+        isOptionalString(data, 'ownerName', 140) &&
+        (data.completionPct is int || data.completionPct is float) && data.completionPct >= 0 && data.completionPct <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRisk(data, orgId, riskId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'title', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'projectId', 'title', 'category', 'probability', 'impact', 'mitigationPlan', 'ownerName', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == riskId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidString(data.title, 1, 240) &&
+        isOptionalString(data, 'category', 80) &&
+        isOptionalString(data, 'probability', 30) &&
+        isOptionalString(data, 'impact', 30) &&
+        isOptionalString(data, 'mitigationPlan', 2000) &&
+        isOptionalString(data, 'ownerName', 140) &&
+        isValidString(data.status, 1, 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWeeklyUpdate(data, orgId, updateId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'referencePeriod', 'status', 'updatedById', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'projectId', 'referencePeriod', 'referenceDate', 'status',
+          'physicalProgress', 'financialProgress', 'activitiesDone', 'nextActivities',
+          'relevantFacts', 'difficulties', 'criticalPointsSummary', 'risksSummary',
+          'neededActions', 'decisionNeeds', 'updatedById', 'updatedByName',
+          'pmoComment', 'correctionRequested', 'correctionNote', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == updateId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidString(data.referencePeriod, 2, 32) &&
+        isOptionalString(data, 'referenceDate', 32) &&
+        isValidString(data.status, 1, 40) &&
+        (!('physicalProgress' in data) || (data.physicalProgress is int || data.physicalProgress is float)) &&
+        (!('financialProgress' in data) || (data.financialProgress is int || data.financialProgress is float)) &&
+        isOptionalString(data, 'activitiesDone', 4000) &&
+        isOptionalString(data, 'nextActivities', 4000) &&
+        isOptionalString(data, 'relevantFacts', 4000) &&
+        isOptionalString(data, 'difficulties', 4000) &&
+        isOptionalString(data, 'criticalPointsSummary', 4000) &&
+        isOptionalString(data, 'risksSummary', 4000) &&
+        isOptionalString(data, 'neededActions', 4000) &&
+        isOptionalString(data, 'decisionNeeds', 4000) &&
+        isValidId(data.updatedById) &&
+        isValidString(data.updatedByName, 1, 140) &&
+        isOptionalString(data, 'pmoComment', 2000) &&
+        (!('correctionRequested' in data) || data.correctionRequested is bool) &&
+        isOptionalString(data, 'correctionNote', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExecutiveSummary(data, orgId, periodKey) {
+      return data.keys().hasAll(['id', 'organizationId', 'referencePeriod', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'referencePeriod', 'mainEvents', 'keyAdvances', 'deviations',
+          'criticalProjectsNote', 'managementPriorities', 'boardInterventions',
+          'updatedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == periodKey &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.referencePeriod, 2, 32) &&
+        isOptionalString(data, 'mainEvents', 4000) &&
+        isOptionalString(data, 'keyAdvances', 4000) &&
+        isOptionalString(data, 'deviations', 4000) &&
+        isOptionalString(data, 'criticalProjectsNote', 4000) &&
+        isOptionalString(data, 'managementPriorities', 4000) &&
+        isOptionalString(data, 'boardInterventions', 4000) &&
+        isValidString(data.updatedByName, 1, 140) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCriticalPoint(data, orgId, cpId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'unitId', 'category', 'description', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'projectId', 'unitId', 'category', 'description', 'impact',
+          'responsibleName', 'identifiedDate', 'resolutionDeadline', 'containmentAction',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == cpId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidId(data.unitId) &&
+        isValidString(data.category, 1, 60) &&
+        isValidString(data.description, 1, 2000) &&
+        isOptionalString(data, 'impact', 2000) &&
+        isOptionalString(data, 'responsibleName', 140) &&
+        isOptionalString(data, 'identifiedDate', 32) &&
+        isOptionalString(data, 'resolutionDeadline', 32) &&
+        isOptionalString(data, 'containmentAction', 2000) &&
+        isValidString(data.status, 1, 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActionPlan(data, orgId, actionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'code', 'description', 'projectId', 'unitId', 'status', 'completionPct', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'code', 'description', 'projectId', 'unitId',
+          'responsibleId', 'responsibleName', 'priority', 'openDate', 'dueDate',
+          'status', 'completionPct', 'comments', 'evidence', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == actionId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.code, 1, 32) &&
+        isValidString(data.description, 1, 2000) &&
+        isValidId(data.projectId) &&
+        isValidId(data.unitId) &&
+        isOptionalString(data, 'responsibleId', 128) &&
+        isOptionalString(data, 'responsibleName', 140) &&
+        isOptionalString(data, 'priority', 30) &&
+        isOptionalString(data, 'openDate', 32) &&
+        isOptionalString(data, 'dueDate', 32) &&
+        isValidString(data.status, 1, 40) &&
+        (data.completionPct is int || data.completionPct is float) && data.completionPct >= 0 && data.completionPct <= 100 &&
+        isOptionalString(data, 'comments', 2000) &&
+        isOptionalString(data, 'evidence', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActionReprogramming(data, orgId, reprogId) {
+      return data.keys().hasAll(['id', 'organizationId', 'actionId', 'previousDueDate', 'newDueDate', 'justification', 'changedByName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'actionId', 'previousDueDate', 'newDueDate', 'justification', 'changedByName', 'createdAt']) &&
+        isValidId(data.id) && data.id == reprogId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.actionId) &&
+        isValidString(data.previousDueDate, 1, 32) &&
+        isValidString(data.newDueDate, 1, 32) &&
+        isValidString(data.justification, 1, 1000) &&
+        isValidString(data.changedByName, 1, 140) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBoardDecision(data, orgId, decisionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'description', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'projectId', 'description', 'justification', 'nonDecisionImpact',
+          'requesterName', 'requestDate', 'deliberationDeadline', 'deciderName', 'decisionTaken',
+          'decisionDate', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == decisionId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidString(data.description, 1, 2000) &&
+        isOptionalString(data, 'justification', 2000) &&
+        isOptionalString(data, 'nonDecisionImpact', 2000) &&
+        isOptionalString(data, 'requesterName', 140) &&
+        isOptionalString(data, 'requestDate', 32) &&
+        isOptionalString(data, 'deliberationDeadline', 32) &&
+        isOptionalString(data, 'deciderName', 140) &&
+        isOptionalString(data, 'decisionTaken', 2000) &&
+        isOptionalString(data, 'decisionDate', 32) &&
+        isValidString(data.status, 1, 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFinancial(data, orgId, projectId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'currency', 'budget', 'ytdBooked', 'committed', 'remainingToCommit', 'manualRemainingOverride', 'forecast', 'expectedDeviation', 'updatedByName', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'projectId', 'currency', 'budget', 'ytdBooked', 'committed', 'remainingToCommit', 'manualRemainingOverride', 'forecast', 'expectedDeviation', 'updatedByName', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) && data.projectId == projectId &&
+        isValidString(data.currency, 3, 10) &&
+        (data.budget is int || data.budget is float) &&
+        (data.ytdBooked is int || data.ytdBooked is float) &&
+        (data.committed is int || data.committed is float) &&
+        (data.remainingToCommit is int || data.remainingToCommit is float) &&
+        data.manualRemainingOverride is bool &&
+        (data.forecast is int || data.forecast is float) &&
+        (data.expectedDeviation is int || data.expectedDeviation is float) &&
+        isValidString(data.updatedByName, 1, 140) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFinancialHistory(data, orgId, entryId) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'currency', 'budget', 'ytdBooked', 'committed', 'remainingToCommit', 'forecast', 'expectedDeviation', 'source', 'changedByName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'projectId', 'currency', 'budget', 'ytdBooked', 'committed', 'remainingToCommit', 'forecast', 'expectedDeviation', 'source', 'changedByName', 'note', 'createdAt']) &&
+        isValidId(data.id) && data.id == entryId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.projectId) &&
+        isValidString(data.currency, 3, 10) &&
+        (data.budget is int || data.budget is float) &&
+        (data.ytdBooked is int || data.ytdBooked is float) &&
+        (data.committed is int || data.committed is float) &&
+        (data.remainingToCommit is int || data.remainingToCommit is float) &&
+        (data.forecast is int || data.forecast is float) &&
+        (data.expectedDeviation is int || data.expectedDeviation is float) &&
+        isValidString(data.source, 1, 60) &&
+        isValidString(data.changedByName, 1, 140) &&
+        isOptionalString(data, 'note', 500) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, orgId, auditId) {
+      return data.keys().hasAll(['id', 'organizationId', 'userId', 'userName', 'userRole', 'actionType', 'entityType', 'entityId', 'entityLabel', 'details', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'userId', 'userName', 'userRole', 'actionType', 'entityType', 'entityId', 'entityLabel', 'details', 'previousValue', 'newValue', 'createdAt']) &&
+        isValidId(data.id) && data.id == auditId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidId(data.userId) && data.userId == request.auth.uid &&
+        isValidString(data.userName, 1, 140) &&
+        isValidString(data.userRole, 1, 40) &&
+        isValidString(data.actionType, 1, 80) &&
+        isValidString(data.entityType, 1, 80) &&
+        isValidString(data.entityId, 1, 128) &&
+        isValidString(data.entityLabel, 1, 240) &&
+        isValidString(data.details, 1, 2000) &&
+        isOptionalString(data, 'previousValue', 2000) &&
+        isOptionalString(data, 'newValue', 2000) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGeneratedReport(data, orgId, reportId) {
+      return data.keys().hasAll(['id', 'organizationId', 'documentCode', 'reportType', 'reportTitle', 'referencePeriod', 'unitId', 'unitLabel', 'payloadJson', 'generatedById', 'generatedByName', 'generatedAt', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'documentCode', 'reportType', 'reportTitle', 'referencePeriod',
+          'unitId', 'unitLabel', 'clientCompanyName', 'clientLogoDataUrl',
+          'managingCompanyName', 'managingLogoDataUrl', 'payloadJson',
+          'generatedById', 'generatedByName', 'generatedAt', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == reportId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isValidString(data.documentCode, 1, 64) &&
+        isValidString(data.reportType, 1, 64) &&
+        isValidString(data.reportTitle, 1, 200) &&
+        isValidString(data.referencePeriod, 1, 32) &&
+        isValidString(data.unitId, 1, 128) &&
+        isValidString(data.unitLabel, 1, 160) &&
+        isOptionalString(data, 'clientCompanyName', 160) &&
+        isOptionalString(data, 'clientLogoDataUrl', 65536) &&
+        isOptionalString(data, 'managingCompanyName', 160) &&
+        isOptionalString(data, 'managingLogoDataUrl', 65536) &&
+        isValidString(data.payloadJson, 2, 250000) &&
+        isValidId(data.generatedById) && data.generatedById == request.auth.uid &&
+        isValidString(data.generatedByName, 1, 140) &&
+        isValidString(data.generatedAt, 1, 64) &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Top-level Collections
+    // =========================================================================
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /{path=**}/invites/{inviteId} {
+      allow get, list: if isVerifiedUser() && existing().email == request.auth.token.email;
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /userProfiles/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['activeOrgId', 'env', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /userMemberships/{userId}/orgs/{orgId} {
+      allow get: if isValidId(userId) && isValidId(orgId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isValidId(orgId) && isVerifiedUser() &&
+        isValidUserMembership(incoming(), orgId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (isOwner(userId) && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO') ||
+          (isOwner(userId) && isOrgMember(orgId) && incoming().role == get(memberPath(orgId, userId)).data.role) ||
+          isOrgAdmin(orgId)
+        );
+      allow update: if isValidId(userId) && isValidId(orgId) && isVerifiedUser() &&
+        isValidUserMembership(incoming(), orgId) &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isOrgAdmin(orgId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['orgCode', 'orgName', 'role', 'active', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(orgId) && isOrgAdmin(orgId);
+    }
+
+    match /orgDirectory/{orgCodeKey} {
+      allow get: if isValidId(orgCodeKey) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(orgCodeKey) && isVerifiedUser() &&
+        isValidOrgDirectory(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(orgCodeKey) && isVerifiedUser() &&
+        isValidOrgDirectory(incoming()) &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        isOrgAdmin(existing().organizationId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // Organizations & Isolated Tenant Subcollections
+    // =========================================================================
+    match /organizations/{orgId} {
+      allow get: if isValidId(orgId) && (isOrgMember(orgId) || isOrgOwner(orgId));
+      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(orgId) && isVerifiedUser() &&
+        isValidOrganization(incoming(), orgId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(orgId) && isVerifiedUser() &&
+        isValidOrganization(incoming(), orgId) &&
+        incoming().id == existing().id &&
+        incoming().code == existing().code &&
+        incoming().env == existing().env &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isOrgAdmin(orgId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod', 'onboardingCompleted',
+          'clientCompanyName', 'clientLogoDataUrl', 'clientLogoUpdatedAt',
+          'managingCompanyName', 'managingLogoDataUrl', 'managingLogoUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow get: if isValidId(orgId) && isValidId(memberUid) && (isOrgAdmin(orgId) || isOwner(memberUid));
+        allow list: if isValidId(orgId) && isOrgAdmin(orgId);
+        allow create: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
+          isValidMember(incoming(), orgId, memberUid) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            (memberUid == request.auth.uid && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO' && incoming().active == true) ||
+            isOrgAdmin(orgId) ||
+            (
+              memberUid == request.auth.uid &&
+              ('inviteId' in incoming()) &&
+              isValidId(incoming().inviteId) &&
+              exists(/databases/$(database)/documents/organizations/$(orgId)/invites/$(incoming().inviteId)) &&
+              get(/databases/$(database)/documents/organizations/$(orgId)/invites/$(incoming().inviteId)).data.email == request.auth.token.email &&
+              get(/databases/$(database)/documents/organizations/$(orgId)/invites/$(incoming().inviteId)).data.role == incoming().role &&
+              get(/databases/$(database)/documents/organizations/$(orgId)/invites/$(incoming().inviteId)).data.active == true
+            )
+          );
+        allow update: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
+          isValidMember(incoming(), orgId, memberUid) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'lastAccess', 'updatedAt'])) ||
+            (isOwner(memberUid) && isOrgMember(orgId) && incoming().role == existing().role && incoming().active == existing().active && incoming().canExport == existing().canExport && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'lastAccess', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      match /directory/{memberUid} {
+        allow get: if isValidId(orgId) && isValidId(memberUid) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
+          isValidDirectoryMember(incoming(), orgId, memberUid) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            (memberUid == request.auth.uid && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO') ||
+            isOrgAdmin(orgId) ||
+            (memberUid == request.auth.uid && existsAfter(memberPath(orgId, memberUid)))
+          );
+        allow update: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
+          isValidDirectoryMember(incoming(), orgId, memberUid) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgAdmin(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'active', 'unitIds', 'projectIds', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /invites/{inviteId} {
+        allow get: if isValidId(orgId) && isValidId(inviteId) && (
+          isOrgAdmin(orgId) ||
+          (isVerifiedUser() && existing().email == request.auth.token.email)
+        );
+        allow list: if isValidId(orgId) && (
+          isOrgAdmin(orgId) ||
+          (isVerifiedUser() && existing().email == request.auth.token.email)
+        );
+        allow create: if isValidId(orgId) && isValidId(inviteId) && isVerifiedUser() &&
+          isValidInvite(incoming(), orgId, inviteId) &&
+          isOrgAdmin(orgId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(inviteId) && (
+          isOrgAdmin(orgId) ||
+          (isVerifiedUser() && existing().email == request.auth.token.email)
+        );
+      }
+
+      match /units/{unitId} {
+        allow get: if isValidId(orgId) && isValidId(unitId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(unitId) && isVerifiedUser() &&
+          isValidUnit(incoming(), orgId, unitId) &&
+          isOrgAdmin(orgId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(unitId) && isVerifiedUser() &&
+          isValidUnit(incoming(), orgId, unitId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgAdmin(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'description', 'responsibleName', 'status', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(unitId) && isOrgAdmin(orgId);
+      }
+
+      match /exchangeRates/{currency} {
+        allow get: if isValidId(orgId) && isValidId(currency) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(currency) && isVerifiedUser() &&
+          isValidExchangeRate(incoming(), orgId, currency) &&
+          isOrgMember(orgId) &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(currency) && isVerifiedUser() &&
+          isValidExchangeRate(incoming(), orgId, currency) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().currency == existing().currency &&
+          incoming().updatedAt == request.time &&
+          isOrgMember(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rateToBase', 'updatedBy', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /programs/{programId} {
+        allow get: if isValidId(orgId) && isValidId(programId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(programId) && isVerifiedUser() &&
+          isValidProgram(incoming(), orgId, programId) &&
+          isOrgAdmin(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/units/$(incoming().unitId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(programId) && isVerifiedUser() &&
+          isValidProgram(incoming(), orgId, programId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgAdmin(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'name', 'description', 'unitId', 'sponsor', 'managerName',
+            'startDate', 'expectedEndDate', 'status', 'approvedBudget', 'currency', 'updatedAt'
+          ]);
+        allow delete: if isValidId(orgId) && isValidId(programId) && isOrgAdmin(orgId);
+      }
+
+      match /projects/{projectId} {
+        allow get: if isValidId(orgId) && isValidId(projectId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(projectId) && isVerifiedUser() &&
+          isValidProject(incoming(), orgId, projectId) &&
+          isOrgAdmin(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/units/$(incoming().unitId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(projectId) && isVerifiedUser() &&
+          isValidProject(incoming(), orgId, projectId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'code', 'name', 'unitId', 'programId', 'description', 'managerId', 'managerName',
+              'sponsor', 'startDate', 'expectedEndDate', 'approvedBudget', 'currency',
+              'priority', 'status', 'physicalProgress', 'financialProgress', 'archived',
+              'deletedAt', 'deletedById', 'deletedByName', 'updatedAt'
+            ])) ||
+            (isOrgEditor(orgId) &&
+              (!('deletedAt' in existing()) || existing().deletedAt == null) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'physicalProgress', 'financialProgress', 'description',
+                'expectedEndDate', 'priority', 'updatedAt'
+              ]))
+          );
+        allow delete: if isValidId(orgId) && isValidId(projectId) && isOrgAdmin(orgId) &&
+          ('deletedAt' in existing()) && existing().deletedAt != null;
+      }
+
+      match /deliverables/{deliverableId} {
+        allow get: if isValidId(orgId) && isValidId(deliverableId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(deliverableId) && isVerifiedUser() &&
+          isValidDeliverable(incoming(), orgId, deliverableId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(deliverableId) && isVerifiedUser() &&
+          isValidDeliverable(incoming(), orgId, deliverableId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgEditor(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'dueDate', 'status', 'ownerName', 'completionPct', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(deliverableId) && isOrgEditor(orgId);
+      }
+
+      match /risks/{riskId} {
+        allow get: if isValidId(orgId) && isValidId(riskId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(riskId) && isVerifiedUser() &&
+          isValidRisk(incoming(), orgId, riskId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(riskId) && isVerifiedUser() &&
+          isValidRisk(incoming(), orgId, riskId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgEditor(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'probability', 'impact', 'mitigationPlan', 'ownerName', 'status', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(riskId) && isOrgEditor(orgId);
+      }
+
+      match /weeklyUpdates/{updateId} {
+        allow get: if isValidId(orgId) && isValidId(updateId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(updateId) && isVerifiedUser() &&
+          isValidWeeklyUpdate(incoming(), orgId, updateId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(updateId) && isVerifiedUser() &&
+          isValidWeeklyUpdate(incoming(), orgId, updateId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'physicalProgress', 'financialProgress', 'activitiesDone', 'nextActivities',
+              'relevantFacts', 'difficulties', 'criticalPointsSummary', 'risksSummary',
+              'neededActions', 'decisionNeeds', 'pmoComment', 'correctionRequested', 'correctionNote', 'updatedAt'
+            ])) ||
+            (isOrgEditor(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'physicalProgress', 'financialProgress', 'activitiesDone', 'nextActivities',
+              'relevantFacts', 'difficulties', 'criticalPointsSummary', 'risksSummary',
+              'neededActions', 'decisionNeeds', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(orgId) && isValidId(updateId) && isOrgAdmin(orgId);
+      }
+
+      match /executiveSummaries/{periodKey} {
+        allow get: if isValidId(orgId) && isValidId(periodKey) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(periodKey) && isVerifiedUser() &&
+          isValidExecutiveSummary(incoming(), orgId, periodKey) &&
+          isOrgAdmin(orgId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(periodKey) && isVerifiedUser() &&
+          isValidExecutiveSummary(incoming(), orgId, periodKey) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgAdmin(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'mainEvents', 'keyAdvances', 'deviations', 'criticalProjectsNote',
+            'managementPriorities', 'boardInterventions', 'updatedByName', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /criticalPoints/{cpId} {
+        allow get: if isValidId(orgId) && isValidId(cpId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(cpId) && isVerifiedUser() &&
+          isValidCriticalPoint(incoming(), orgId, cpId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(cpId) && isVerifiedUser() &&
+          isValidCriticalPoint(incoming(), orgId, cpId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgEditor(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'category', 'description', 'impact', 'responsibleName', 'identifiedDate',
+            'resolutionDeadline', 'containmentAction', 'status', 'updatedAt'
+          ]);
+        allow delete: if isValidId(orgId) && isValidId(cpId) && isOrgAdmin(orgId);
+      }
+
+      match /actions/{actionId} {
+        allow get: if isValidId(orgId) && isValidId(actionId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(actionId) && isVerifiedUser() &&
+          isValidActionPlan(incoming(), orgId, actionId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(actionId) && isVerifiedUser() &&
+          isValidActionPlan(incoming(), orgId, actionId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgEditor(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'description', 'responsibleId', 'responsibleName', 'priority',
+            'openDate', 'dueDate', 'status', 'completionPct', 'comments', 'evidence', 'updatedAt'
+          ]);
+        allow delete: if isValidId(orgId) && isValidId(actionId) && isOrgAdmin(orgId);
+      }
+
+      match /actionReprogrammings/{reprogId} {
+        allow get: if isValidId(orgId) && isValidId(reprogId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(reprogId) && isVerifiedUser() &&
+          isValidActionReprogramming(incoming(), orgId, reprogId) &&
+          isOrgEditor(orgId) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(reprogId) && isOrgAdmin(orgId);
+      }
+
+      match /decisions/{decisionId} {
+        allow get: if isValidId(orgId) && isValidId(decisionId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(decisionId) && isVerifiedUser() &&
+          isValidBoardDecision(incoming(), orgId, decisionId) &&
+          isOrgEditor(orgId) &&
+          exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(decisionId) && isVerifiedUser() &&
+          isValidBoardDecision(incoming(), orgId, decisionId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isOrgEditor(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'description', 'justification', 'nonDecisionImpact', 'requesterName',
+            'requestDate', 'deliberationDeadline', 'deciderName', 'decisionTaken',
+            'decisionDate', 'status', 'updatedAt'
+          ]);
+        allow delete: if isValidId(orgId) && isValidId(decisionId) && isOrgAdmin(orgId);
+      }
+
+      match /financials/{projectId} {
+        allow get: if isValidId(orgId) && isValidId(projectId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(projectId) && isVerifiedUser() &&
+          isValidFinancial(incoming(), orgId, projectId) &&
+          isOrgAdmin(orgId) &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(projectId) && isVerifiedUser() &&
+          isValidFinancial(incoming(), orgId, projectId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().projectId == existing().projectId &&
+          incoming().updatedAt == request.time &&
+          isOrgAdmin(orgId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'currency', 'budget', 'ytdBooked', 'committed', 'remainingToCommit',
+            'manualRemainingOverride', 'forecast', 'expectedDeviation', 'updatedByName', 'updatedAt'
+          ]);
+        allow delete: if isValidId(orgId) && isValidId(projectId) && isOrgAdmin(orgId);
+      }
+
+      match /financialHistory/{entryId} {
+        allow get: if isValidId(orgId) && isValidId(entryId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(entryId) && isVerifiedUser() &&
+          isValidFinancialHistory(incoming(), orgId, entryId) &&
+          isOrgAdmin(orgId) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(entryId) && isOrgAdmin(orgId);
+      }
+
+      match /auditLogs/{auditId} {
+        allow get: if isValidId(orgId) && isValidId(auditId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(auditId) && isVerifiedUser() &&
+          isValidAuditLog(incoming(), orgId, auditId) &&
+          (isOrgMember(orgId) || isOrgOwner(orgId)) &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /generatedReports/{reportId} {
+        allow get: if isValidId(orgId) && isValidId(reportId) && isOrgMember(orgId);
+        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(reportId) && isVerifiedUser() &&
+          isValidGeneratedReport(incoming(), orgId, reportId) &&
+          isOrgExporter(orgId) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(reportId) && isOrgAdmin(orgId);
+      }
+    }
+  }
+}

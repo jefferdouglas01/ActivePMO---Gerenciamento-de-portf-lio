@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { Layers } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { AppShell, type NavModule } from './components/layout/SidebarAndHeader';
@@ -19,30 +20,35 @@ import {
 import { WeeklyReportModule } from './components/modules/WeeklyReportModule';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { ToastContainer, type ToastMessage } from './components/ui/ToastAndModal';
-import {
-  ApiError,
-  apiFetch,
-  checkBackendHealth,
-  setActiveEnvironment,
-  setInMemoryAuthToken,
-} from './lib/api';
+import { auth, firebaseInitError, testConnection } from './lib/firebase';
 import { LanguageProvider, useLanguage } from './lib/i18n';
+import {
+  formatReadableFirebaseError,
+  loadPortfolioSnapshotFromFirestore,
+  resolveUserSession,
+  signOutFirebase,
+} from './lib/ppmService';
 import type {
   AppEnvironment,
   DashboardFilters,
   Organization,
   PortfolioSnapshot,
   UserAccount,
+  UserRole,
 } from './types/ppm';
 
 function AppContent() {
   const { tr } = useLanguage();
   const [env, setEnv] = useState<AppEnvironment>('TEST');
-  const [hasOrganizations, setHasOrganizations] = useState(true);
   const [booting, setBooting] = useState(true);
-  const [serviceError, setServiceError] = useState<string | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(firebaseInitError);
+
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const [needsOrg, setNeedsOrg] = useState(false);
 
   const [user, setUser] = useState<UserAccount | null>(null);
+  const [sandboxRoleOverride, setSandboxRoleOverride] = useState<UserRole | null>(null);
   const [organization, setOrganization] = useState<Organization | null>(null);
   const [snapshot, setSnapshot] = useState<PortfolioSnapshot | null>(null);
 
@@ -62,6 +68,9 @@ function AppContent() {
     status: 'ALL',
   });
 
+  const envRef = useRef(env);
+  envRef.current = env;
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
@@ -74,152 +83,166 @@ function AppContent() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const loadPortfolio = useCallback(async (targetEnv?: AppEnvironment) => {
-    const data = await apiFetch<PortfolioSnapshot>('/api/portfolio', {
-      envOverride: targetEnv,
-    });
-    setSnapshot(data);
-    setOrganization(data.organization);
-    setFilters((prev) => ({
-      ...prev,
-      referencePeriod: prev.referencePeriod || data.organization.currentPeriod,
-    }));
-    return data;
-  }, []);
+  const loadPortfolio = useCallback(
+    async (orgId: string, account: UserAccount) => {
+      const data = await loadPortfolioSnapshotFromFirestore(orgId, account.role, account.id);
+      setSnapshot(data);
+      setOrganization(data.organization);
+      setFilters((prev) => ({
+        ...prev,
+        referencePeriod: prev.referencePeriod || data.organization.currentPeriod,
+      }));
+      return data;
+    },
+    [],
+  );
 
-  const initializeServices = useCallback(
-    async (targetEnv: AppEnvironment = env) => {
-      setBooting(true);
-      setServiceError(null);
+  const syncFirebaseSession = useCallback(
+    async (
+      fbUser: FirebaseUser | null,
+      opts?: {
+        envOverride?: AppEnvironment;
+        orgCodeHint?: string;
+        sandboxRoleOverride?: UserRole | null;
+      },
+    ) => {
+      const targetEnv = opts?.envOverride ?? envRef.current;
+      if (opts?.envOverride) {
+        setEnv(opts.envOverride);
+      }
+      if (opts && 'sandboxRoleOverride' in opts) {
+        setSandboxRoleOverride(opts.sandboxRoleOverride ?? null);
+      }
+
+      setFirebaseUser(fbUser);
+
+      if (firebaseInitError) {
+        setServiceError(firebaseInitError);
+        setBooting(false);
+        return;
+      }
+
       try {
-        await checkBackendHealth(targetEnv);
+        const session = await resolveUserSession(fbUser, targetEnv, opts?.orgCodeHint);
+        setNeedsVerification(session.status === 'needs_verification');
+        setNeedsOrg(session.status === 'needs_org');
 
-        const session = await apiFetch<{
-          authenticated: boolean;
-          env: AppEnvironment;
-          user: UserAccount | null;
-          organization: Organization | null;
-        }>('/api/auth/session', { envOverride: targetEnv });
-
-        if (session.authenticated && session.user && session.organization) {
+        if (session.status === 'authenticated' && session.user && session.organization) {
           setEnv(session.env);
-          setActiveEnvironment(session.env);
           setUser(session.user);
           setOrganization(session.organization);
           setShowOnboarding(
             session.user.role === 'ADMINISTRATIVO' && !session.organization.onboardingCompleted,
           );
-          await loadPortfolio(session.env);
+          setFilters((prev) => ({
+            referencePeriod: prev.referencePeriod || session.organization!.currentPeriod,
+            unitId: prev.unitId || 'ALL',
+            programId: prev.programId || 'ALL',
+            projectId: prev.projectId || 'ALL',
+            responsible: prev.responsible || 'ALL',
+            status: prev.status || 'ALL',
+          }));
+          await loadPortfolio(session.organization.id, session.user);
         } else {
-          const status = await apiFetch<{ env: AppEnvironment; hasOrganizations: boolean }>(
-            `/api/env-status?env=${targetEnv}`,
-            { envOverride: targetEnv },
-          );
-          setHasOrganizations(Boolean(status.hasOrganizations));
+          setUser(null);
+          setOrganization(null);
+          setSnapshot(null);
+          setShowOnboarding(false);
         }
       } catch (err) {
-        console.error('[ActivePMO Initialization Error]', err);
-        const message =
-          err instanceof ApiError
-            ? err.message
-            : tr(
-                'Não foi possível conectar aos serviços da aplicação. Verifique a conexão com o servidor e o banco de dados.',
-                'Unable to connect to application services. Check server and database connectivity.',
-              );
-        setServiceError(message);
+        console.error('[ActivePMO Session Resolution Error]', err);
+        const msg = formatReadableFirebaseError(
+          err,
+          tr(
+            'Não foi possível carregar sua sessão no Cloud Firestore.',
+            'Failed to load your session from Cloud Firestore.',
+          ),
+        );
+        setServiceError(msg);
+        notify('error', msg);
       } finally {
         setBooting(false);
       }
     },
-    [env, loadPortfolio, tr],
+    [loadPortfolio, notify, tr],
   );
 
+  const checkFirebaseConnectivity = useCallback(async () => {
+    setServiceError(null);
+    const probe = await testConnection();
+    if (!probe.ok) {
+      setServiceError(probe.error || tr('Falha na conexão com Firebase.', 'Firebase connection failed.'));
+    }
+    return probe.ok;
+  }, [tr]);
+
   useEffect(() => {
-    void initializeServices('TEST');
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    const boot = async () => {
+      setBooting(true);
+      await checkFirebaseConnectivity();
+      if (firebaseInitError || !auth) {
+        if (active) setBooting(false);
+        return;
+      }
+
+      unsubscribe = onAuthStateChanged(
+        auth,
+        async (fbUser) => {
+          if (!active) return;
+          await syncFirebaseSession(fbUser);
+        },
+        (authErr) => {
+          console.error('[ActivePMO Auth Listener Error]', authErr);
+          if (active) {
+            setServiceError(formatReadableFirebaseError(authErr));
+            setBooting(false);
+          }
+        },
+      );
+    };
+
+    void boot();
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleChangeEnv = async (nextEnv: AppEnvironment) => {
-    setEnv(nextEnv);
-    setActiveEnvironment(nextEnv);
-    setServiceError(null);
-    try {
-      const status = await apiFetch<{ hasOrganizations: boolean }>(`/api/env-status?env=${nextEnv}`, {
-        envOverride: nextEnv,
-      });
-      setHasOrganizations(Boolean(status.hasOrganizations));
-    } catch (err) {
-      console.error('[ActivePMO Env Switch Error]', nextEnv, err);
-      setHasOrganizations(false);
-      if (err instanceof ApiError && (err.code === 'SERVICE_UNAVAILABLE' || err.code === 'NETWORK_UNAVAILABLE')) {
-        setServiceError(err.message);
-      }
+  const handleRetryConnection = async () => {
+    setBooting(true);
+    const ok = await checkFirebaseConnectivity();
+    if (ok && auth) {
+      await syncFirebaseSession(auth.currentUser);
+    } else {
+      setBooting(false);
     }
   };
 
-  const handleAuthenticated = async (res: {
-    token: string;
-    env: AppEnvironment;
-    user: UserAccount;
-    organization: Organization;
-  }) => {
-    if (!res || !res.user || !res.organization || !res.token) {
-      const invalidMsg = tr(
-        'Resposta de autenticação inválida recebida do servidor.',
-        'Invalid authentication response received from server.',
-      );
-      console.error('[ActivePMO Auth Payload Error]', res);
-      setServiceError(invalidMsg);
-      throw new Error(invalidMsg);
-    }
-
+  const handleChangeEnv = async (nextEnv: AppEnvironment) => {
+    setEnv(nextEnv);
     setServiceError(null);
-    setEnv(res.env);
-    setActiveEnvironment(res.env);
-    setInMemoryAuthToken(res.token);
-    setUser(res.user);
-    setOrganization(res.organization);
-    setFilters({
-      referencePeriod: res.organization.currentPeriod,
-      unitId: 'ALL',
-      programId: 'ALL',
-      projectId: 'ALL',
-      responsible: 'ALL',
-      status: 'ALL',
-    });
-    setActiveModule('dashboard');
-    setSelectedProjectId(null);
-    setShowOnboarding(
-      res.user.role === 'ADMINISTRATIVO' && !res.organization.onboardingCompleted,
-    );
-    try {
-      await loadPortfolio(res.env);
-    } catch (err) {
-      console.error('[ActivePMO Portfolio Load Error]', err);
-      setInMemoryAuthToken(null);
-      setUser(null);
-      setOrganization(null);
-      setSnapshot(null);
-      notify(
-        'error',
-        err instanceof Error
-          ? err.message
-          : tr('Falha ao carregar dados do portfólio após login.', 'Failed to load portfolio after login.'),
-      );
-      throw err;
+    setSandboxRoleOverride(null);
+    if (auth?.currentUser) {
+      await syncFirebaseSession(auth.currentUser, { envOverride: nextEnv, sandboxRoleOverride: null });
     }
   };
 
   const handleLogout = async () => {
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      await signOutFirebase();
     } catch {
       // ignore
     }
-    setInMemoryAuthToken(null);
     setUser(null);
+    setSandboxRoleOverride(null);
     setOrganization(null);
     setSnapshot(null);
     setShowOnboarding(false);
+    setNeedsOrg(false);
+    setNeedsVerification(false);
   };
 
   const resetFilters = () => {
@@ -249,8 +272,8 @@ function AppContent() {
             <div className="font-display text-lg font-bold text-[#0F2942] dark:text-white">ActivePMO</div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
               {tr(
-                'Inicializando serviços, autenticação e conexão com a base de dados...',
-                'Initializing services, authentication, and database connection...',
+                'Inicializando Firebase Authentication e Cloud Firestore...',
+                'Initializing Firebase Authentication and Cloud Firestore...',
               )}
             </p>
           </div>
@@ -262,32 +285,43 @@ function AppContent() {
     );
   }
 
-  if (!user || !organization || !snapshot) {
+  if (!user || !organization || !snapshot || needsVerification || needsOrg) {
     return (
       <>
         <AuthScreen
           env={env}
           onChangeEnv={handleChangeEnv}
-          hasOrganizations={hasOrganizations}
+          firebaseUser={firebaseUser}
+          needsVerification={needsVerification}
+          needsOrg={needsOrg}
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
           serviceError={serviceError}
-          onRetryConnection={() => initializeServices(env)}
-          onAuthenticated={handleAuthenticated}
+          onRetryConnection={handleRetryConnection}
+          onSessionSynced={async (opts) => {
+            await syncFirebaseSession(auth?.currentUser ?? null, opts);
+          }}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );
   }
 
-  if (showOnboarding && user.role === 'ADMINISTRATIVO') {
+  const effectiveUser: UserAccount =
+    env === 'TEST' && sandboxRoleOverride ? { ...user, role: sandboxRoleOverride } : user;
+
+  const refreshActivePortfolio = async () => {
+    await loadPortfolio(organization.id, user);
+  };
+
+  if (showOnboarding && effectiveUser.role === 'ADMINISTRATIVO') {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
         <OnboardingWizard
           snapshot={snapshot}
-          onRefresh={async () => {
-            await loadPortfolio(env);
-          }}
+          user={effectiveUser}
+          env={env}
+          onRefresh={refreshActivePortfolio}
           onNotify={notify}
           onComplete={() => {
             setShowOnboarding(false);
@@ -307,7 +341,7 @@ function AppContent() {
           setActiveModule(m);
           if (m !== 'projects') setSelectedProjectId(null);
         }}
-        user={user}
+        user={effectiveUser}
         organization={organization}
         env={env}
         darkMode={darkMode}
@@ -317,14 +351,12 @@ function AppContent() {
         {activeModule === 'dashboard' && (
           <ExecutiveDashboard
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             filters={filters}
             onChangeFilters={setFilters}
             onResetFilters={resetFilters}
             onOpenProject={openProjectFromElsewhere}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -332,12 +364,10 @@ function AppContent() {
         {activeModule === 'projects' && (
           <ProjectsModule
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             selectedProjectId={selectedProjectId}
             onSelectProject={setSelectedProjectId}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -345,11 +375,9 @@ function AppContent() {
         {activeModule === 'programs' && (
           <ProgramsModule
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             onOpenProject={openProjectFromElsewhere}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -357,11 +385,9 @@ function AppContent() {
         {activeModule === 'weekly' && (
           <WeeklyReportModule
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             filters={filters}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -369,10 +395,8 @@ function AppContent() {
         {activeModule === 'actions' && (
           <ActionPlanModule
             snapshot={snapshot}
-            user={user}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            user={effectiveUser}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -380,10 +404,8 @@ function AppContent() {
         {activeModule === 'critical' && (
           <CriticalPointsModule
             snapshot={snapshot}
-            user={user}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            user={effectiveUser}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -391,10 +413,8 @@ function AppContent() {
         {activeModule === 'decisions' && (
           <DecisionsModule
             snapshot={snapshot}
-            user={user}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            user={effectiveUser}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -402,11 +422,9 @@ function AppContent() {
         {activeModule === 'financial' && (
           <FinancialModule
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             filters={filters}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
@@ -414,27 +432,24 @@ function AppContent() {
         {activeModule === 'reports' && (
           <ReportsModule
             snapshot={snapshot}
-            user={user}
+            user={effectiveUser}
             filters={filters}
             onChangeFilters={setFilters}
             onResetFilters={resetFilters}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}
 
         {activeModule === 'history' && <HistoryAuditModule snapshot={snapshot} />}
 
-        {activeModule === 'admin' && user.role === 'ADMINISTRATIVO' && (
+        {activeModule === 'admin' && effectiveUser.role === 'ADMINISTRATIVO' && (
           <AdministrationModule
             snapshot={snapshot}
+            user={effectiveUser}
             env={env}
             onOpenWizard={() => setShowOnboarding(true)}
-            onRefresh={async () => {
-              await loadPortfolio(env);
-            }}
+            onRefresh={refreshActivePortfolio}
             onNotify={notify}
           />
         )}

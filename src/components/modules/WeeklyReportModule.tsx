@@ -1,9 +1,14 @@
 import React, { useState } from 'react';
 import { ClipboardCheck, AlertCircle, MessageSquare, FileDown, FileSpreadsheet, GitCompare, ArrowRightLeft } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
 import { exportPortfolioToExcel, exportPortfolioToPDF } from '../../lib/exports';
 import { formatDateBR, formatDateTimeBR, getAvailablePeriods, getStatusBadgeClass } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
+import {
+  archiveReportInFirestore,
+  formatReadableFirebaseError,
+  reviewWeeklyUpdatePmoInFirestore,
+  submitWeeklyUpdateInFirestore,
+} from '../../lib/ppmService';
 import type {
   CriticalPointCategory,
   DashboardFilters,
@@ -80,13 +85,9 @@ export function WeeklyReportModule({
     if (!selectedProject) return;
     setSaving(true);
     try {
-      const res = await apiFetch<
-        WeeklyUpdate & {
-          syncedCounts?: { actions: number; criticalPoints: number; decisions: number };
-        }
-      >('/api/weekly-updates', {
-        method: 'POST',
-        body: JSON.stringify({
+      const res = await submitWeeklyUpdateInFirestore(
+        snapshot.organization.id,
+        {
           projectId: selectedProject.id,
           referencePeriod: selectedPeriod,
           referenceDate: form.referenceDate,
@@ -106,8 +107,10 @@ export function WeeklyReportModule({
           actionResponsibleName: form.actionResponsibleName || undefined,
           decisionNeeds: form.decisionNeeds,
           decisionDeadline: form.decisionDeadline || undefined,
-        }),
-      });
+        },
+        snapshot,
+        user,
+      );
       await onRefresh();
       setForm((prev) => ({
         ...prev,
@@ -163,7 +166,7 @@ export function WeeklyReportModule({
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error ? err.message : tr('Erro ao registrar atualização.', 'Failed to record weekly update.'),
+        formatReadableFirebaseError(err, tr('Erro ao registrar atualização.', 'Failed to record weekly update.')),
       );
     } finally {
       setSaving(false);
@@ -200,13 +203,10 @@ export function WeeklyReportModule({
     e.preventDefault();
     if (!pmoModal) return;
     try {
-      await apiFetch(`/api/weekly-updates/${pmoModal.id}/pmo`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          pmoComment,
-          correctionRequested: correctionReq,
-          correctionNote,
-        }),
+      await reviewWeeklyUpdatePmoInFirestore(snapshot.organization.id, pmoModal.id, {
+        pmoComment,
+        correctionRequested: correctionReq,
+        correctionNote,
       });
       await onRefresh();
       setPmoModal(null);
@@ -214,7 +214,7 @@ export function WeeklyReportModule({
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error ? err.message : tr('Erro ao registrar parecer do PMO.', 'Failed to save PMO review.'),
+        formatReadableFirebaseError(err, tr('Erro ao registrar parecer do PMO.', 'Failed to save PMO review.')),
       );
     }
   };
@@ -230,17 +230,14 @@ export function WeeklyReportModule({
         lang,
       });
       try {
-        await apiFetch('/api/reports/history', {
-          method: 'POST',
-          body: JSON.stringify(artifact),
-        });
+        await archiveReportInFirestore(snapshot.organization, artifact, user);
         await onRefresh();
       } catch {
         // Histórico secundário não bloqueia download
       }
       onNotify('success', tr('Reporte semanal consolidado exportado em PDF.', 'Consolidated weekly report exported to PDF.'));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : tr('Erro ao exportar PDF.', 'Failed to export PDF.'));
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao exportar PDF.', 'Failed to export PDF.')));
     }
   };
 
