@@ -15,7 +15,23 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
-import appletConfig from '../../firebase-applet-config.json';
+
+interface LocalAppletFirebaseConfig {
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId?: string;
+  firestoreDatabaseId?: string;
+}
+
+const localConfigModules = import.meta.glob<{ default?: LocalAppletFirebaseConfig }>(
+  '../../firebase-applet-config.json',
+  { eager: true },
+);
+const appletConfig: LocalAppletFirebaseConfig =
+  Object.values(localConfigModules)[0]?.default ?? {};
 
 export enum OperationType {
   CREATE = 'create',
