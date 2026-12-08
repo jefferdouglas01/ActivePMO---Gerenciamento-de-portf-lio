@@ -7,9 +7,36 @@ import { defineConfig } from 'vite';
 
 const rootDir = import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  const devEnvDefine: Record<string, string> = {};
+  if (command === 'serve' && !process.env.VITE_FIREBASE_API_KEY) {
+    const localCfgPath = path.resolve(rootDir, 'firebase-applet-config.json');
+    if (fs.existsSync(localCfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8')) as Record<string, string>;
+        const mapping: Record<string, string> = {
+          VITE_FIREBASE_API_KEY: parsed.apiKey || '',
+          VITE_FIREBASE_AUTH_DOMAIN: parsed.authDomain || '',
+          VITE_FIREBASE_PROJECT_ID: parsed.projectId || '',
+          VITE_FIREBASE_STORAGE_BUCKET: parsed.storageBucket || '',
+          VITE_FIREBASE_MESSAGING_SENDER_ID: parsed.messagingSenderId || '',
+          VITE_FIREBASE_APP_ID: parsed.appId || '',
+          VITE_FIREBASE_DATABASE_ID: parsed.firestoreDatabaseId || '(default)',
+        };
+        for (const [key, val] of Object.entries(mapping)) {
+          if (!process.env[key] && val) {
+            devEnvDefine[`import.meta.env.${key}`] = JSON.stringify(val);
+          }
+        }
+      } catch {
+        // Ignore malformed local config in dev
+      }
+    }
+  }
+
   return {
     base: '/',
+    define: devEnvDefine,
     plugins: [
       react(),
       tailwindcss(),

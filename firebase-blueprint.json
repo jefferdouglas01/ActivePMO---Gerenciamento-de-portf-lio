@@ -41,6 +41,7 @@
         "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
         "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
         "active": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "REJECTED", "SUSPENDED"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -56,13 +57,16 @@
         "name": { "type": "string", "maxLength": 160 },
         "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "REJECTED", "SUSPENDED"] },
+        "statusReason": { "type": "string", "maxLength": 500 },
+        "taxId": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["organizationId", "code", "name", "env", "ownerUid", "createdAt"]
     },
     "Organization": {
       "title": "Organization",
-      "description": "Corporate tenant workspace with operating settings and dual visual identity branding.",
+      "description": "Corporate tenant workspace with governance status, timezone, operating settings, and dual visual identity branding.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -72,14 +76,29 @@
         "segment": { "type": "string", "maxLength": 100 },
         "baseCurrency": { "type": "string", "maxLength": 10 },
         "currentPeriod": { "type": "string", "maxLength": 20 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "REJECTED", "SUSPENDED"] },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 140 },
+        "requestedByEmail": { "type": "string", "maxLength": 160 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 140 },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "rejectedAt": { "type": "string", "maxLength": 64 },
+        "rejectionReason": { "type": "string", "maxLength": 1000 },
+        "suspendedAt": { "type": "string", "maxLength": 64 },
+        "suspendedByUid": { "type": "string", "maxLength": 128 },
+        "suspensionReason": { "type": "string", "maxLength": 1000 },
         "onboardingCompleted": { "type": "boolean" },
         "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "clientCompanyName": { "type": "string", "maxLength": 160 },
         "clientLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "clientLogoPath": { "type": "string", "maxLength": 512 },
         "clientLogoUpdatedAt": { "type": "string", "maxLength": 64 },
         "managingCompanyName": { "type": "string", "maxLength": 160 },
         "managingLogoDataUrl": { "type": "string", "maxLength": 65536 },
+        "managingLogoPath": { "type": "string", "maxLength": 512 },
         "managingLogoUpdatedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -88,7 +107,7 @@
     },
     "OrgMember": {
       "title": "OrgMember",
-      "description": "Private member profile containing email and RBAC permissions.",
+      "description": "Private member profile containing email, status, and RBAC permissions.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -98,6 +117,7 @@
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "role": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
         "active": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "REJECTED", "SUSPENDED"] },
         "canExport": { "type": "boolean" },
         "unitIds": { "type": "array" },
         "projectIds": { "type": "array" },
@@ -218,6 +238,8 @@
         "sponsor": { "type": "string", "maxLength": 140 },
         "startDate": { "type": "string", "maxLength": 32 },
         "expectedEndDate": { "type": "string", "maxLength": 32 },
+        "baselineStartDate": { "type": "string", "maxLength": 32 },
+        "baselineEndDate": { "type": "string", "maxLength": 32 },
         "approvedBudget": { "type": "number" },
         "currency": { "type": "string", "maxLength": 10 },
         "priority": { "type": "string", "enum": ["Baixa", "Média", "Alta", "Crítica"] },
@@ -496,6 +518,140 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "organizationId", "documentCode", "reportType", "reportTitle", "referencePeriod", "unitId", "unitLabel", "payloadJson", "generatedById", "generatedByName", "generatedAt", "createdAt"]
+    },
+    "TaxIdDirectoryEntry": {
+      "title": "TaxIdDirectoryEntry",
+      "description": "Lookup index mapping environment and normalized taxId/CNPJ to organizationId.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 32 },
+        "name": { "type": "string", "maxLength": 160 },
+        "taxId": { "type": "string", "maxLength": 40 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "REJECTED", "SUSPENDED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "code", "name", "taxId", "env", "ownerUid", "createdAt"]
+    },
+    "OrgApprovalRequest": {
+      "title": "OrgApprovalRequest",
+      "description": "Organization creation and activation approval request reviewed by Platform Admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "orgCode": { "type": "string", "maxLength": 32 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "taxId": { "type": "string", "maxLength": 40 },
+        "segment": { "type": "string", "maxLength": 100 },
+        "baseCurrency": { "type": "string", "maxLength": 10 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "maxLength": 140 },
+        "requesterEmail": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "CANCELLED"] },
+        "designatedAdminUid": { "type": "string", "maxLength": 128 },
+        "designatedAdminRole": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 140 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "decisionJustification": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "orgCode", "orgName", "env", "baseCurrency", "timezone", "requesterUid", "requesterName", "requesterEmail", "status", "createdAt", "updatedAt"]
+    },
+    "AccessRequest": {
+      "title": "AccessRequest",
+      "description": "Access request submitted by a user to join an organization or activate first access.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "orgCode": { "type": "string", "maxLength": 32 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "env": { "type": "string", "enum": ["TEST", "OFFICIAL"] },
+        "requestType": { "type": "string", "maxLength": 48 },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "maxLength": 140 },
+        "requesterEmail": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "CANCELLED"] },
+        "assignedRole": { "type": "string", "enum": ["ADMINISTRATIVO", "USUÁRIO", "VISUALIZADOR"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 140 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "decisionJustification": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "orgCode", "orgName", "env", "requestType", "requesterUid", "requesterName", "requesterEmail", "status", "createdAt", "updatedAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Global platform configuration managed by Platform Admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "defaultTimezone": { "type": "string", "maxLength": 64 },
+        "allowPublicOrgRegistration": { "type": "boolean" },
+        "allowPublicAccessRequests": { "type": "boolean" },
+        "platformName": { "type": "string", "maxLength": 140 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "defaultTimezone", "allowPublicOrgRegistration", "allowPublicAccessRequests", "updatedAt"]
+    },
+    "PlatformNotification": {
+      "title": "PlatformNotification",
+      "description": "Notification targeted to Platform Admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "title", "message", "read", "createdAt"]
+    },
+    "OrgNotification": {
+      "title": "OrgNotification",
+      "description": "Notification scoped to an organization or member.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "targetRole": { "type": "string", "maxLength": 40 },
+        "type": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizationId", "type", "title", "message", "read", "createdAt"]
+    },
+    "PlatformAuditLog": {
+      "title": "PlatformAuditLog",
+      "description": "Global platform audit trail entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 140 },
+        "actorRole": { "type": "string", "maxLength": 64 },
+        "actionType": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 80 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "entityLabel": { "type": "string", "maxLength": 240 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorName", "actorRole", "actionType", "entityType", "entityId", "entityLabel", "details", "createdAt"]
     }
   },
   "firestore": {
@@ -598,6 +754,34 @@
     "/organizations/{orgId}/generatedReports/{reportId}": {
       "schema": { "$ref": "#/entities/GeneratedReportRecord" },
       "description": "Archived PDF reports with frozen visual identity."
+    },
+    "/organizations/{orgId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/OrgNotification" },
+      "description": "Organization notifications."
+    },
+    "/taxIdDirectory/{taxKey}": {
+      "schema": { "$ref": "#/entities/TaxIdDirectoryEntry" },
+      "description": "TaxId/CNPJ uniqueness lookup index."
+    },
+    "/orgRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/OrgApprovalRequest" },
+      "description": "Organization creation & activation approval requests."
+    },
+    "/accessRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/AccessRequest" },
+      "description": "Organization membership access requests."
+    },
+    "/platformSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Global platform configuration."
+    },
+    "/platformNotifications/{notifId}": {
+      "schema": { "$ref": "#/entities/PlatformNotification" },
+      "description": "Platform admin notification inbox."
+    },
+    "/platformAuditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/PlatformAuditLog" },
+      "description": "Global platform audit trail."
     }
   }
 }

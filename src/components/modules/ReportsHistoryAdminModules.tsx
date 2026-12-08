@@ -15,6 +15,10 @@ import {
   History,
   CheckCircle2,
   XCircle,
+  ShieldAlert,
+  UserCheck,
+  UserX,
+  Clock,
 } from 'lucide-react';
 import {
   exportPortfolioToExcel,
@@ -23,10 +27,15 @@ import {
 } from '../../lib/exports';
 import {
   convertToBaseCurrency,
+  DEFAULT_TIMEZONE,
   filterProjects,
   formatCurrency,
   formatDateBR,
   formatDateTimeBR,
+  formatExpectedDeviation,
+  formatIsoWeekLabel,
+  getCurrentIsoWeekKey,
+  getIsoWeekKey,
   getStatusBadgeClass,
 } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
@@ -40,6 +49,7 @@ import {
   getTrashedProjectDetailsFromFirestore,
   permanentDeleteTrashedProjectInFirestore,
   restoreTrashedProjectInFirestore,
+  reviewAccessRequestInFirestore,
   saveOrganizationVisualIdentity,
   sendFirebasePasswordReset,
   updateOrganizationSettings,
@@ -47,6 +57,7 @@ import {
   updateUnitInFirestore,
 } from '../../lib/ppmService';
 import type {
+  AccessRequest,
   AppEnvironment,
   DashboardFilters,
   GeneratedReportRecord,
@@ -58,7 +69,7 @@ import type {
   UserAccount,
   UserRole,
 } from '../../types/ppm';
-import { CURRENCIES } from '../../types/ppm';
+import { CURRENCIES, ORGANIZATION_TIMEZONES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
 import { FilterBar } from './FilterBar';
 
@@ -256,7 +267,7 @@ export function ReportsModule({
             <div className="text-center border-t border-slate-200 dark:border-slate-800 pt-2">
               <h2 className="font-display text-base font-bold text-[#0F2942] dark:text-white">{selectedReportLabel}</h2>
               <p className="text-[11px] text-slate-500">
-                {tr('Período', 'Period')}: {filters.referencePeriod || org.currentPeriod} · {tr('Unidade', 'Unit')}:{' '}
+                {tr('Período', 'Period')}: {formatIsoWeekLabel(filters.referencePeriod || org.currentPeriod, lang)} · {tr('Unidade', 'Unit')}:{' '}
                 {filters.unitId === 'ALL' ? 'ALL' : unitMap.get(filters.unitId)?.name ?? filters.unitId} · {reportProjects.length}{' '}
                 {tr('projeto(s) no recorte', 'project(s) in scope')}
               </p>
@@ -477,7 +488,7 @@ export function ReportsModule({
                     <td className="px-4 py-3">
                       <div className="font-semibold">{rec.reportTitle}</div>
                       <div className="text-[11px] text-slate-500">
-                        {tr('Período', 'Period')}: {rec.referencePeriod} · {tr('Unidade', 'Unit')}: {rec.unitLabel}
+                        {tr('Período', 'Period')}: {formatIsoWeekLabel(rec.referencePeriod, lang)} · {tr('Unidade', 'Unit')}: {rec.unitLabel}
                       </div>
                     </td>
                     <td className="px-4 py-3">
@@ -538,14 +549,51 @@ export function ReportsModule({
 /* ============================================================================
  * 2. HISTÓRICO E AUDITORIA PERMANENTE
  * ==========================================================================*/
-export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }) {
+export function HistoryAuditModule({
+  snapshot,
+  user,
+}: {
+  snapshot: PortfolioSnapshot;
+  user?: UserAccount;
+}) {
   const { lang, tr, trEnum } = useLanguage();
   const [entityFilter, setEntityFilter] = useState('ALL');
+  const [weekFilter, setWeekFilter] = useState('ALL');
   const [search, setSearch] = useState('');
+  const orgTz = snapshot.organization.timezone || DEFAULT_TIMEZONE;
+
+  if (user?.role === 'VISUALIZADOR') {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center space-y-2">
+        <ShieldAlert className="w-8 h-8 text-amber-500 mx-auto" />
+        <h2 className="font-display text-lg font-bold text-[#0F2942] dark:text-white">
+          {tr('Acesso Restrito', 'Restricted Access')}
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {tr(
+            'O perfil Visualizador não possui permissão para acessar o módulo de Histórico e Auditoria.',
+            'Viewer profile does not have permission to access the History & Audit module.',
+          )}
+        </p>
+      </div>
+    );
+  }
 
   const entityTypes = Array.from(new Set(snapshot.auditLogs.map((l) => l.entityType))).sort();
+  const availableWeeks = Array.from(
+    new Set(
+      snapshot.auditLogs
+        .map((l) => (l.createdAt ? getIsoWeekKey(l.createdAt, orgTz) : ''))
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => b.localeCompare(a));
+
   const logs = snapshot.auditLogs.filter((l) => {
     if (entityFilter !== 'ALL' && l.entityType !== entityFilter) return false;
+    if (weekFilter !== 'ALL') {
+      const logWeek = l.createdAt ? getIsoWeekKey(l.createdAt, orgTz) : '';
+      if (logWeek !== weekFilter) return false;
+    }
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
@@ -565,8 +613,8 @@ export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }
         </h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
           {tr(
-            'Registro permanente e imutável de atualizações, alterações financeiras, permissões, ações e decisões.',
-            'Permanent, immutable record of updates, financial changes, permissions, actions, and decisions.',
+            `Registro permanente e imutável de atualizações, alterações financeiras, permissões, ações e decisões · Semana atual: ${formatIsoWeekLabel(getCurrentIsoWeekKey(orgTz), lang)}.`,
+            `Permanent, immutable record of updates, financial changes, permissions, actions, and decisions · Current week: ${formatIsoWeekLabel(getCurrentIsoWeekKey(orgTz), lang)}.`,
           )}
         </p>
       </div>
@@ -579,6 +627,18 @@ export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }
           placeholder={tr('Filtrar por usuário, entidade ou detalhe...', 'Filter by user, entity, or detail...')}
           className="flex-1 min-w-[240px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
         />
+        <select
+          value={weekFilter}
+          onChange={(e) => setWeekFilter(e.target.value)}
+          className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+        >
+          <option value="ALL">{tr('Todas as Semanas ISO', 'All ISO Weeks')}</option>
+          {availableWeeks.map((wk) => (
+            <option key={wk} value={wk}>
+              {formatIsoWeekLabel(wk, lang)}
+            </option>
+          ))}
+        </select>
         <select
           value={entityFilter}
           onChange={(e) => setEntityFilter(e.target.value)}
@@ -599,6 +659,7 @@ export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }
             <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
               <tr>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Data / Hora', 'Date / Time')}</th>
+                <th className="text-left px-4 py-3 font-semibold">{tr('Semana ISO', 'ISO Week')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Usuário', 'User')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Evento', 'Event')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Entidade', 'Entity')}</th>
@@ -608,34 +669,40 @@ export function HistoryAuditModule({ snapshot }: { snapshot: PortfolioSnapshot }
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                     {tr('Nenhum registro encontrado.', 'No records found.')}
                   </td>
                 </tr>
               ) : (
-                logs.map((l) => (
-                  <tr key={l.id}>
-                    <td className="px-4 py-3 tabular-figures whitespace-nowrap">{formatDateTimeBR(l.createdAt, lang)}</td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <div className="font-medium">{l.userName}</div>
-                      <div className="text-[11px] text-slate-500">{trEnum(l.userRole)}</div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] whitespace-nowrap">{l.actionType}</td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <div className="font-medium">{l.entityLabel}</div>
-                      <div className="text-[11px] text-slate-500">{l.entityType}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div>{l.details}</div>
-                      {(l.previousValue || l.newValue) && (
-                        <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                          {l.previousValue ? `${tr('Antes', 'Before')}: ${l.previousValue} → ` : ''}
-                          {l.newValue ? `${tr('Depois', 'After')}: ${l.newValue}` : ''}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                logs.map((l) => {
+                  const isoWk = l.createdAt ? getIsoWeekKey(l.createdAt, orgTz) : '—';
+                  return (
+                    <tr key={l.id}>
+                      <td className="px-4 py-3 tabular-nums whitespace-nowrap">{formatDateTimeBR(l.createdAt, lang, orgTz)}</td>
+                      <td className="px-4 py-3 font-mono text-[11px] whitespace-nowrap text-slate-600 dark:text-slate-300">
+                        {isoWk}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="font-medium">{l.userName}</div>
+                        <div className="text-[11px] text-slate-500">{trEnum(l.userRole)}</div>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] whitespace-nowrap">{l.actionType}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="font-medium">{l.entityLabel}</div>
+                        <div className="text-[11px] text-slate-500">{l.entityType}</div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div>{l.details}</div>
+                        {(l.previousValue || l.newValue) && (
+                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                            {l.previousValue ? `${tr('Antes', 'Before')}: ${l.previousValue} → ` : ''}
+                            {l.newValue ? `${tr('Depois', 'After')}: ${l.newValue}` : ''}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -664,7 +731,7 @@ export function AdministrationModule({
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const { lang, tr, trEnum } = useLanguage();
-  const [tab, setTab] = useState<'company' | 'units' | 'users' | 'trash' | 'general'>('units');
+  const [tab, setTab] = useState<'company' | 'units' | 'users' | 'requests' | 'trash' | 'general'>('units');
   const [settingsSubTab, setSettingsSubTab] = useState<'visual-identity' | 'system'>('visual-identity');
 
   // Identidade Visual (Logomarca do Cliente e da Empresa Gerenciadora — independentes)
@@ -801,13 +868,41 @@ export function AdministrationModule({
     taxId: snapshot.organization.taxId,
     segment: snapshot.organization.segment,
     baseCurrency: snapshot.organization.baseCurrency,
+    timezone: snapshot.organization.timezone || 'America/Sao_Paulo',
     currentPeriod: snapshot.organization.currentPeriod,
   });
+
+  useEffect(() => {
+    setCompanyForm({
+      name: snapshot.organization.name,
+      taxId: snapshot.organization.taxId,
+      segment: snapshot.organization.segment,
+      baseCurrency: snapshot.organization.baseCurrency,
+      timezone: snapshot.organization.timezone || 'America/Sao_Paulo',
+      currentPeriod: snapshot.organization.currentPeriod,
+    });
+  }, [
+    snapshot.organization.id,
+    snapshot.organization.name,
+    snapshot.organization.taxId,
+    snapshot.organization.segment,
+    snapshot.organization.baseCurrency,
+    snapshot.organization.timezone,
+    snapshot.organization.currentPeriod,
+  ]);
 
   const saveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await updateOrganizationSettings(snapshot.organization.id, companyForm, user);
+      const autoPeriod = getCurrentIsoWeekKey(companyForm.timezone);
+      await updateOrganizationSettings(
+        snapshot.organization.id,
+        {
+          ...companyForm,
+          currentPeriod: autoPeriod,
+        },
+        user,
+      );
       await onRefresh();
       onNotify('success', tr('Dados da empresa atualizados.', 'Company settings updated.'));
     } catch (err) {
@@ -933,7 +1028,85 @@ export function AdministrationModule({
     canExport: true,
     unitIds: [] as string[],
     projectIds: [] as string[],
+    suspensionReason: '',
   });
+
+  // Solicitações de Acesso da Organização
+  const [inspectReq, setInspectReq] = useState<AccessRequest | null>(null);
+  const [reviewReq, setReviewReq] = useState<{ req: AccessRequest; action: 'APPROVED' | 'REJECTED' } | null>(null);
+  const [reviewRole, setReviewRole] = useState<UserRole | ''>('');
+  const [reviewCanExport, setReviewCanExport] = useState(true);
+  const [reviewUnitIds, setReviewUnitIds] = useState<string[]>([]);
+  const [reviewProjectIds, setReviewProjectIds] = useState<string[]>([]);
+  const [reviewJustification, setReviewJustification] = useState('');
+  const [reviewSaving, setReviewSaving] = useState(false);
+
+  const openApproveReqModal = (req: AccessRequest) => {
+    setReviewReq({ req, action: 'APPROVED' });
+    setReviewRole('');
+    setReviewCanExport(true);
+    setReviewUnitIds([]);
+    setReviewProjectIds([]);
+    setReviewJustification('');
+  };
+
+  const openRejectReqModal = (req: AccessRequest) => {
+    setReviewReq({ req, action: 'REJECTED' });
+    setReviewRole('');
+    setReviewJustification('');
+  };
+
+  const handleReviewAccessSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewReq) return;
+    if (reviewReq.action === 'APPROVED' && !reviewRole) {
+      onNotify(
+        'error',
+        tr(
+          'Selecione explicitamente o perfil do usuário (ADMINISTRATIVO, USUÁRIO ou VISUALIZADOR).',
+          'Explicitly select the user role (ADMINISTRATIVO, USUÁRIO, or VISUALIZADOR).',
+        ),
+      );
+      return;
+    }
+    if (reviewReq.action === 'REJECTED' && !reviewJustification.trim()) {
+      onNotify(
+        'error',
+        tr('Informe a justificativa da rejeição.', 'Enter a justification for the rejection.'),
+      );
+      return;
+    }
+    setReviewSaving(true);
+    try {
+      await reviewAccessRequestInFirestore({
+        request: reviewReq.req,
+        decision: reviewReq.action,
+        assignedRole: reviewReq.action === 'APPROVED' ? (reviewRole as UserRole) : undefined,
+        canExport: reviewCanExport,
+        unitIds: reviewUnitIds,
+        projectIds: reviewProjectIds,
+        justification: reviewJustification,
+        actor: {
+          uid: user.id,
+          name: user.name,
+          role: user.role,
+        },
+      });
+      await onRefresh();
+      setReviewReq(null);
+      setInspectReq(null);
+      onNotify(
+        'success',
+        reviewReq.action === 'APPROVED'
+          ? tr('Solicitação aprovada e membro ativado com o perfil selecionado.', 'Request approved and member activated.')
+          : tr('Solicitação rejeitada e registrada no histórico.', 'Request rejected and logged.'),
+      );
+    } catch (err) {
+      onNotify('error', formatReadableFirebaseError(err, tr('Erro ao revisar solicitação.', 'Error reviewing request.')));
+    } finally {
+      setReviewSaving(false);
+    }
+  };
 
   const openUserCreate = () => {
     setEditingUser(null);
@@ -946,6 +1119,7 @@ export function AdministrationModule({
       canExport: true,
       unitIds: [],
       projectIds: [],
+      suspensionReason: '',
     });
     setUserModalOpen(true);
   };
@@ -961,6 +1135,7 @@ export function AdministrationModule({
       canExport: u.canExport,
       unitIds: u.unitIds,
       projectIds: u.projectIds,
+      suspensionReason: u.suspensionReason || '',
     });
     setUserModalOpen(true);
   };
@@ -979,6 +1154,7 @@ export function AdministrationModule({
             canExport: userForm.canExport,
             unitIds: userForm.unitIds,
             projectIds: userForm.projectIds,
+            suspensionReason: !userForm.active ? userForm.suspensionReason : undefined,
           },
           user,
         );
@@ -994,6 +1170,34 @@ export function AdministrationModule({
       setUserModalOpen(false);
     } catch (err) {
       onNotify('error', formatReadableFirebaseError(err, tr('Erro ao salvar usuário.', 'Error saving user.')));
+    }
+  };
+
+  const quickToggleUserActive = async (targetUser: UserAccount) => {
+    try {
+      await updateOrgUserInFirestore(
+        snapshot.organization.id,
+        targetUser,
+        {
+          name: targetUser.name,
+          role: targetUser.role,
+          active: !targetUser.active,
+          canExport: targetUser.canExport,
+          unitIds: targetUser.unitIds,
+          projectIds: targetUser.projectIds,
+          suspensionReason: targetUser.active ? tr('Suspenso pelo administrador da organização', 'Suspended by organization admin') : undefined,
+        },
+        user,
+      );
+      await onRefresh();
+      onNotify(
+        'success',
+        targetUser.active
+          ? tr(`Usuário ${targetUser.name} suspenso.`, `User ${targetUser.name} suspended.`)
+          : tr(`Usuário ${targetUser.name} reativado.`, `User ${targetUser.name} reactivated.`),
+      );
+    } catch (err) {
+      onNotify('error', formatReadableFirebaseError(err, tr('Operação bloqueada.', 'Operation blocked.')));
     }
   };
 
@@ -1194,6 +1398,13 @@ export function AdministrationModule({
     return true;
   });
 
+  const activeAdminsCount = snapshot.users.filter(
+    (x) => x.role === 'ADMINISTRATIVO' && x.active && (x.status ?? 'ACTIVE') === 'ACTIVE',
+  ).length;
+  const accessRequests = snapshot.accessRequests ?? [];
+  const pendingAccessRequests = accessRequests.filter((r) => r.status === 'PENDING');
+  const decidedAccessRequests = accessRequests.filter((r) => r.status !== 'PENDING');
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1203,8 +1414,8 @@ export function AdministrationModule({
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {tr(
-              `Parametrização da empresa, unidades dinâmicas, usuários, perfis RBAC, Lixeira e backup (${env}).`,
-              `Company setup, dynamic units, users, RBAC roles, Trash, and backup (${env}).`,
+              `Parametrização da empresa, unidades dinâmicas, usuários, aprovações, Lixeira e backup (${env}).`,
+              `Company setup, dynamic units, users, approvals, Trash, and backup (${env}).`,
             )}
           </p>
         </div>
@@ -1214,6 +1425,12 @@ export function AdministrationModule({
             [
               ['units', tr('Unidades', 'Units')],
               ['users', tr('Usuários e Perfis', 'Users & Roles')],
+              [
+                'requests',
+                pendingAccessRequests.length > 0
+                  ? tr(`Solicitações (${pendingAccessRequests.length})`, `Requests (${pendingAccessRequests.length})`)
+                  : tr('Solicitações de Acesso', 'Access Requests'),
+              ],
               ['trash', trashedList.length > 0 ? tr(`Lixeira (${trashedList.length})`, `Trash (${trashedList.length})`) : tr('Lixeira', 'Trash')],
               ['company', tr('Dados da Empresa', 'Company Data')],
               ['general', tr('Configurações', 'Settings')],
@@ -1322,7 +1539,13 @@ export function AdministrationModule({
       {/* Tab Usuários & Permissões */}
       {tab === 'users' && (
         <div className="space-y-4">
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-slate-500">
+              {tr(
+                `Administradores ativos na organização: ${activeAdminsCount}. Múltiplos administradores são permitidos; o sistema protege contra remoção ou suspensão do último administrador ativo.`,
+                `Active organization admins: ${activeAdminsCount}. Multiple administrators are supported; the system prevents removing or suspending the last active administrator.`,
+              )}
+            </div>
             <button
               type="button"
               onClick={openUserCreate}
@@ -1346,40 +1569,214 @@ export function AdministrationModule({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {snapshot.users.map((u) => (
-                  <tr key={u.id}>
-                    <td className="px-4 py-3">
-                      <div className="font-semibold">{u.name}</div>
-                      <div className="text-[11px] text-slate-500">{u.email}</div>
-                    </td>
-                    <td className="px-4 py-3 font-semibold">{trEnum(u.role)}</td>
-                    <td className="px-4 py-3 text-slate-500">
-                      {u.role === 'ADMINISTRATIVO'
-                        ? tr('Todas as unidades e projetos', 'All units and projects')
-                        : `${u.unitIds.length} ${tr('unidade(s)', 'unit(s)')} · ${u.projectIds.length} ${tr('projeto(s)', 'project(s)')} · ${tr('Exportar', 'Export')}: ${u.canExport ? tr('Sim', 'Yes') : tr('Não', 'No')}`}
-                    </td>
-                    <td className="px-4 py-3 tabular-figures text-slate-500">{formatDateTimeBR(u.lastAccess, lang)}</td>
-                    <td className="px-4 py-3">
-                      <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(u.active ? 'Ativa' : 'Inativa')}`}>
-                        {u.active ? tr('Ativo', 'Active') : tr('Inativo', 'Inactive')}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-2">
-                        <button type="button" onClick={() => openUserEdit(u)} className="text-sky-600 hover:underline font-semibold inline-flex items-center gap-1">
-                          <Edit3 className="w-3.5 h-3.5" />
-                          {tr('Permissões', 'Permissions')}
-                        </button>
-                        <button type="button" onClick={() => issuePasswordReset(u)} className="text-slate-600 dark:text-slate-300 hover:underline inline-flex items-center gap-1">
-                          <KeyRound className="w-3.5 h-3.5" />
-                          {tr('Reset Senha', 'Reset Password')}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {snapshot.users.map((u) => {
+                  const isSoleAdmin = u.role === 'ADMINISTRATIVO' && u.active && activeAdminsCount <= 1;
+                  return (
+                    <tr key={u.id}>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold flex items-center gap-1.5">
+                          <span>{u.name}</span>
+                          {isSoleAdmin && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 text-[10px] font-semibold">
+                              {tr('Único Admin Ativo', 'Sole Active Admin')}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500">{u.email}</div>
+                      </td>
+                      <td className="px-4 py-3 font-semibold">{trEnum(u.role)}</td>
+                      <td className="px-4 py-3 text-slate-500">
+                        {u.role === 'ADMINISTRATIVO'
+                          ? tr('Todas as unidades e projetos', 'All units and projects')
+                          : `${u.unitIds.length} ${tr('unidade(s)', 'unit(s)')} · ${u.projectIds.length} ${tr('projeto(s)', 'project(s)')} · ${tr('Exportar', 'Export')}: ${u.canExport ? tr('Sim', 'Yes') : tr('Não', 'No')}`}
+                      </td>
+                      <td className="px-4 py-3 tabular-figures text-slate-500">{formatDateTimeBR(u.lastAccess, lang)}</td>
+                      <td className="px-4 py-3">
+                        <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(u.active ? 'Ativa' : 'SUSPENDED')}`}>
+                          {u.active ? tr('Ativo', 'Active') : tr('Suspenso', 'Suspended')}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button type="button" onClick={() => openUserEdit(u)} className="text-sky-600 hover:underline font-semibold inline-flex items-center gap-1">
+                            <Edit3 className="w-3.5 h-3.5" />
+                            {tr('Permissões', 'Permissions')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSoleAdmin}
+                            title={
+                              isSoleAdmin
+                                ? tr(
+                                    'Designe outro administrador ativo antes de suspender este usuário.',
+                                    'Assign another active administrator before suspending this user.',
+                                  )
+                                : undefined
+                            }
+                            onClick={() => quickToggleUserActive(u)}
+                            className={`hover:underline font-semibold inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed ${
+                              u.active ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {u.active ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                            {u.active ? tr('Suspender', 'Suspend') : tr('Reativar', 'Reactivate')}
+                          </button>
+                          <button type="button" onClick={() => issuePasswordReset(u)} className="text-slate-600 dark:text-slate-300 hover:underline inline-flex items-center gap-1">
+                            <KeyRound className="w-3.5 h-3.5" />
+                            {tr('Reset Senha', 'Reset Password')}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Tab Solicitações de Acesso */}
+      {tab === 'requests' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-amber-500" />
+                <h2 className="text-sm font-bold text-[#0F2942] dark:text-white">
+                  {tr('Solicitações Pendentes de Aprovação', 'Pending Access Requests')}
+                </h2>
+              </div>
+              <span className="text-xs font-mono text-slate-500">{pendingAccessRequests.length}</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Solicitante', 'Requester')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Tipo / Origem', 'Type / Auth')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Justificativa', 'Note')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Data', 'Date')}</th>
+                    <th className="text-right px-4 py-3 font-semibold">{tr('Decisão', 'Decision')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {pendingAccessRequests.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                        {tr('Nenhuma solicitação pendente para esta organização.', 'No pending requests for this organization.')}
+                      </td>
+                    </tr>
+                  ) : (
+                    pendingAccessRequests.map((req) => (
+                      <tr key={req.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-4 py-3">
+                          <div className="font-semibold">{req.requesterName}</div>
+                          <div className="text-[11px] text-slate-500">{req.requesterEmail}</div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-medium">
+                            {req.requestType === 'NEW_ORG_FIRST_ACCESS'
+                              ? tr('Primeiro Acesso (Nova Org)', 'First Access (New Org)')
+                              : tr('Acesso à Organização', 'Join Organization')}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono">{req.authMethod || 'email'}</div>
+                        </td>
+                        <td className="px-4 py-3 max-w-xs text-slate-600 dark:text-slate-300">
+                          {req.requesterNote || '—'}
+                        </td>
+                        <td className="px-4 py-3 tabular-figures whitespace-nowrap text-slate-500">
+                          {formatDateTimeBR(req.createdAt, lang)}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setInspectReq(req)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {tr('Visualizar', 'Inspect')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openApproveReqModal(req)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              {tr('Aprovar', 'Approve')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openRejectReqModal(req)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 font-semibold"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              {tr('Rejeitar', 'Reject')}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-[#0F2942] dark:text-white">
+                {tr('Histórico de Decisões', 'Decision History')}
+              </h3>
+              <span className="text-xs font-mono text-slate-500">{decidedAccessRequests.length}</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="text-left px-4 py-2.5 font-semibold">{tr('Solicitante', 'Requester')}</th>
+                    <th className="text-left px-4 py-2.5 font-semibold">{tr('Resultado', 'Outcome')}</th>
+                    <th className="text-left px-4 py-2.5 font-semibold">{tr('Perfil Concedido', 'Assigned Role')}</th>
+                    <th className="text-left px-4 py-2.5 font-semibold">{tr('Avaliado por / Justificativa', 'Reviewed By / Note')}</th>
+                    <th className="text-left px-4 py-2.5 font-semibold">{tr('Data', 'Date')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {decidedAccessRequests.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                        {tr('Nenhuma decisão registrada ainda.', 'No decisions recorded yet.')}
+                      </td>
+                    </tr>
+                  ) : (
+                    decidedAccessRequests.map((req) => (
+                      <tr key={req.id}>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium">{req.requesterName}</div>
+                          <div className="text-[11px] text-slate-500">{req.requesterEmail}</div>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(req.status)}`}>
+                            {trEnum(req.status)}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-semibold">
+                          {req.assignedRole ? trEnum(req.assignedRole) : '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-500">
+                          <div>{req.reviewedByName || '—'}</div>
+                          {req.decisionJustification && <div className="text-[11px]">{req.decisionJustification}</div>}
+                        </td>
+                        <td className="px-4 py-2.5 tabular-figures whitespace-nowrap text-slate-500">
+                          {formatDateTimeBR(req.reviewedAt || req.updatedAt, lang)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -1440,14 +1837,30 @@ export function AdministrationModule({
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">{tr('Período de Referência Atual', 'Current Reference Period')}</label>
-              <input
-                type="text"
-                required
-                value={companyForm.currentPeriod}
-                onChange={(e) => setCompanyForm({ ...companyForm, currentPeriod: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
-              />
+              <label className="block text-xs font-medium mb-1">{tr('Fuso Horário (Semana ISO 8601)', 'Timezone (ISO 8601 Week)')}</label>
+              <select
+                value={companyForm.timezone}
+                onChange={(e) => setCompanyForm({ ...companyForm, timezone: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                {ORGANIZATION_TIMEZONES.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium mb-1">{tr('Semana ISO Automática Atual', 'Current Automatic ISO Week')}</label>
+              <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-slate-700 dark:text-slate-300">
+                {formatIsoWeekLabel(getCurrentIsoWeekKey(companyForm.timezone), lang)}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                {tr(
+                  'Calculada automaticamente pelo padrão ISO 8601 (segunda a domingo) conforme o fuso horário selecionado, preservando semanas históricas.',
+                  'Automatically calculated per ISO 8601 (Monday–Sunday) from the selected timezone while preserving historical weeks.',
+                )}
+              </p>
             </div>
           </div>
           <div className="flex justify-end">
@@ -2127,6 +2540,19 @@ export function AdministrationModule({
             </div>
           )}
 
+          {!userForm.active && (
+            <div>
+              <label className="block text-xs font-medium mb-1">{tr('Motivo da Suspensão (opcional)', 'Suspension Reason (optional)')}</label>
+              <input
+                type="text"
+                value={userForm.suspensionReason}
+                onChange={(e) => setUserForm({ ...userForm, suspensionReason: e.target.value })}
+                placeholder={tr('Ex: Desligamento ou mudança de equipe', 'Ex: Role transition or offboarding')}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setUserModalOpen(false)} className="px-4 py-2 rounded-lg border text-xs font-semibold">
               {tr('Cancelar', 'Cancel')}
@@ -2248,7 +2674,10 @@ export function AdministrationModule({
                   </div>
                   <div>
                     <div className="text-slate-500">{tr('Desvio Esperado', 'Expected Deviation')}</div>
-                    <div className="font-semibold">{formatCurrency(inspectingDetails.financial.expectedDeviation, inspectingDetails.financial.currency, lang)}</div>
+                    {(() => {
+                      const dev = formatExpectedDeviation(inspectingDetails.financial.expectedDeviation, inspectingDetails.financial.currency, lang);
+                      return <div className={`font-semibold ${dev.colorClass}`}>{dev.text}</div>;
+                    })()}
                   </div>
                 </div>
               </div>
@@ -2558,6 +2987,199 @@ export function AdministrationModule({
                 className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold"
               >
                 {permDeleting ? tr('Excluindo...', 'Deleting...') : tr('Excluir Definitivamente', 'Delete Permanently')}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Modal Inspecionar Solicitação de Acesso */}
+      <Modal
+        open={Boolean(inspectReq)}
+        title={inspectReq ? tr(`Detalhes da Solicitação — ${inspectReq.requesterName}`, `Request Details — ${inspectReq.requesterName}`) : ''}
+        onClose={() => setInspectReq(null)}
+        maxWidth="max-w-lg"
+      >
+        {inspectReq && (
+          <div className="space-y-4 text-xs">
+            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+              <div><strong>{tr('Solicitante:', 'Requester:')}</strong> {inspectReq.requesterName}</div>
+              <div><strong>{tr('E-mail:', 'Email:')}</strong> {inspectReq.requesterEmail}</div>
+              <div><strong>{tr('Autenticação:', 'Auth Method:')}</strong> {inspectReq.authMethod || 'email'}</div>
+              <div>
+                <strong>{tr('Tipo:', 'Type:')}</strong>{' '}
+                {inspectReq.requestType === 'NEW_ORG_FIRST_ACCESS'
+                  ? tr('Primeiro Acesso (Nova Organização)', 'First Access (New Org)')
+                  : tr('Acesso à Organização Existente', 'Join Existing Org')}
+              </div>
+              <div><strong>{tr('Data da Solicitação:', 'Submitted At:')}</strong> {formatDateTimeBR(inspectReq.createdAt, lang)}</div>
+              <div><strong>{tr('Observação / Justificativa:', 'Note:')}</strong> {inspectReq.requesterNote || '—'}</div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setInspectReq(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
+              >
+                {tr('Fechar', 'Close')}
+              </button>
+              <button
+                type="button"
+                onClick={() => openRejectReqModal(inspectReq)}
+                className="px-4 py-2 rounded-lg border border-red-300 text-red-600 font-semibold"
+              >
+                {tr('Rejeitar', 'Reject')}
+              </button>
+              <button
+                type="button"
+                onClick={() => openApproveReqModal(inspectReq)}
+                className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+              >
+                {tr('Aprovar com Perfil', 'Approve & Assign Role')}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Modal Aprovar / Rejeitar Solicitação de Acesso */}
+      <Modal
+        open={Boolean(reviewReq)}
+        title={
+          reviewReq
+            ? reviewReq.action === 'APPROVED'
+              ? tr(`Aprovar Acesso — ${reviewReq.req.requesterName}`, `Approve Access — ${reviewReq.req.requesterName}`)
+              : tr(`Rejeitar Acesso — ${reviewReq.req.requesterName}`, `Reject Access — ${reviewReq.req.requesterName}`)
+            : ''
+        }
+        onClose={() => setReviewReq(null)}
+        maxWidth="max-w-lg"
+      >
+        {reviewReq && (
+          <form onSubmit={handleReviewAccessSubmit} className="space-y-4 text-xs">
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <div className="font-semibold">{reviewReq.req.requesterName}</div>
+              <div className="text-slate-500">{reviewReq.req.requesterEmail}</div>
+            </div>
+
+            {reviewReq.action === 'APPROVED' && (
+              <>
+                <div>
+                  <label className="block font-semibold mb-1">
+                    {tr('Perfil de Acesso (seleção obrigatória) *', 'Access Role (required) *')}
+                  </label>
+                  <select
+                    required
+                    value={reviewRole}
+                    onChange={(e) => setReviewRole(e.target.value as UserRole | '')}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  >
+                    <option value="">{tr('Selecione o perfil...', 'Select role...')}</option>
+                    <option value="ADMINISTRATIVO">{trEnum('ADMINISTRATIVO')}</option>
+                    <option value="USUÁRIO">{trEnum('USUÁRIO')}</option>
+                    <option value="VISUALIZADOR">{trEnum('VISUALIZADOR')}</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reviewCanExport}
+                    onChange={(e) => setReviewCanExport(e.target.checked)}
+                  />
+                  {tr('Permitir exportar relatórios PDF e Excel', 'Allow exporting PDF and Excel reports')}
+                </label>
+
+                {reviewRole && reviewRole !== 'ADMINISTRATIVO' && (
+                  <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div>
+                      <label className="block font-semibold mb-1">{tr('Unidades Autorizadas', 'Authorized Units')}</label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {snapshot.units.map((u) => {
+                          const checked = reviewUnitIds.includes(u.id);
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              onClick={() =>
+                                setReviewUnitIds(
+                                  checked ? reviewUnitIds.filter((x) => x !== u.id) : [...reviewUnitIds, u.id],
+                                )
+                              }
+                              className={`px-2 py-1 rounded border ${
+                                checked ? 'bg-sky-600 border-sky-600 text-white' : 'border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {u.code} · {u.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">{tr('Projetos Autorizados', 'Authorized Projects')}</label>
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                        {snapshot.projects.map((p) => {
+                          const checked = reviewProjectIds.includes(p.id);
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() =>
+                                setReviewProjectIds(
+                                  checked ? reviewProjectIds.filter((x) => x !== p.id) : [...reviewProjectIds, p.id],
+                                )
+                              }
+                              className={`px-2 py-1 rounded border ${
+                                checked ? 'bg-[#0F2942] border-[#0F2942] text-white dark:bg-sky-600' : 'border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {p.code} · {p.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            <div>
+              <label className="block font-medium mb-1">
+                {reviewReq.action === 'REJECTED'
+                  ? tr('Justificativa da Rejeição *', 'Rejection Justification *')
+                  : tr('Observação da Decisão (opcional)', 'Decision Note (optional)')}
+              </label>
+              <textarea
+                rows={2}
+                required={reviewReq.action === 'REJECTED'}
+                value={reviewJustification}
+                onChange={(e) => setReviewJustification(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReviewReq(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
+              >
+                {tr('Cancelar', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={reviewSaving}
+                className={`px-4 py-2 rounded-lg text-white font-semibold disabled:opacity-50 ${
+                  reviewReq.action === 'APPROVED' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-red-600 hover:bg-red-700'
+                }`}
+              >
+                {reviewSaving
+                  ? tr('Processando...', 'Processing...')
+                  : reviewReq.action === 'APPROVED'
+                    ? tr('Confirmar Aprovação', 'Confirm Approval')
+                    : tr('Confirmar Rejeição', 'Confirm Rejection')}
               </button>
             </div>
           </form>

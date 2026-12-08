@@ -54,11 +54,27 @@ service cloud.firestore {
       return val is string && (val == 'ADMINISTRATIVO' || val == 'USUÁRIO' || val == 'VISUALIZADOR');
     }
 
+    function isOrgStatus(val) {
+      return val is string && (val == 'PENDING' || val == 'ACTIVE' || val == 'REJECTED' || val == 'SUSPENDED');
+    }
+
+    function isMemberStatus(val) {
+      return val is string && (val == 'PENDING' || val == 'ACTIVE' || val == 'REJECTED' || val == 'SUSPENDED');
+    }
+
+    function isRequestStatus(val) {
+      return val is string && (val == 'PENDING' || val == 'APPROVED' || val == 'REJECTED' || val == 'CANCELLED');
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'jdsd38@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
+    }
+
+    function isPlatformAdmin() {
+      return isAdmin();
     }
 
     // =========================================================================
@@ -76,10 +92,21 @@ service cloud.firestore {
       return isVerifiedUser() && exists(orgPath(orgId)) && get(orgPath(orgId)).data.ownerUid == request.auth.uid;
     }
 
+    function isTestOrg(orgId) {
+      return exists(orgPath(orgId)) && get(orgPath(orgId)).data.env == 'TEST';
+    }
+
+    function isOrgActive(orgId) {
+      return exists(orgPath(orgId)) &&
+        (!('status' in get(orgPath(orgId)).data) || get(orgPath(orgId)).data.status == 'ACTIVE');
+    }
+
     function isOrgMember(orgId) {
       return isVerifiedUser() &&
         exists(memberPath(orgId, request.auth.uid)) &&
-        get(memberPath(orgId, request.auth.uid)).data.active == true;
+        get(memberPath(orgId, request.auth.uid)).data.active == true &&
+        (!('status' in get(memberPath(orgId, request.auth.uid)).data) || get(memberPath(orgId, request.auth.uid)).data.status == 'ACTIVE') &&
+        isOrgActive(orgId);
     }
 
     function isOrgAdmin(orgId) {
@@ -114,35 +141,55 @@ service cloud.firestore {
 
     function isValidUserMembership(data, orgId) {
       return data.keys().hasAll(['organizationId', 'orgCode', 'orgName', 'env', 'role', 'active', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['organizationId', 'orgCode', 'orgName', 'env', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['organizationId', 'orgCode', 'orgName', 'env', 'role', 'active', 'status', 'createdAt', 'updatedAt']) &&
         isValidId(data.organizationId) && data.organizationId == orgId &&
         isValidString(data.orgCode, 1, 32) &&
         isValidString(data.orgName, 1, 160) &&
         isEnv(data.env) &&
         isRole(data.role) &&
         data.active is bool &&
+        (!('status' in data) || isMemberStatus(data.status)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidOrgDirectory(data) {
       return data.keys().hasAll(['organizationId', 'code', 'name', 'env', 'ownerUid', 'createdAt']) &&
-        data.keys().hasOnly(['organizationId', 'code', 'name', 'env', 'ownerUid', 'createdAt']) &&
+        data.keys().hasOnly(['organizationId', 'code', 'name', 'env', 'ownerUid', 'status', 'statusReason', 'taxId', 'createdAt']) &&
         isValidId(data.organizationId) &&
         isValidString(data.code, 2, 32) &&
         isValidString(data.name, 2, 160) &&
         isEnv(data.env) &&
         isValidId(data.ownerUid) &&
+        (!('status' in data) || isOrgStatus(data.status)) &&
+        isOptionalString(data, 'statusReason', 500) &&
+        isOptionalString(data, 'taxId', 40) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTaxIdDirectory(data) {
+      return data.keys().hasAll(['organizationId', 'code', 'name', 'taxId', 'env', 'ownerUid', 'createdAt']) &&
+        data.keys().hasOnly(['organizationId', 'code', 'name', 'taxId', 'env', 'ownerUid', 'status', 'createdAt']) &&
+        isValidId(data.organizationId) &&
+        isValidString(data.code, 2, 32) &&
+        isValidString(data.name, 2, 160) &&
+        isValidString(data.taxId, 4, 40) &&
+        isEnv(data.env) &&
+        isValidId(data.ownerUid) &&
+        (!('status' in data) || isOrgStatus(data.status)) &&
         data.createdAt is timestamp;
     }
 
     function isValidOrganization(data, orgId) {
       return data.keys().hasAll(['id', 'code', 'name', 'baseCurrency', 'currentPeriod', 'onboardingCompleted', 'env', 'ownerUid', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'id', 'code', 'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod',
+          'id', 'code', 'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod', 'timezone',
+          'status', 'requestedByUid', 'requestedByName', 'requestedByEmail',
+          'approvedByUid', 'approvedByName', 'approvedAt',
+          'rejectedAt', 'rejectionReason', 'suspendedAt', 'suspendedByUid', 'suspensionReason',
           'onboardingCompleted', 'env', 'ownerUid',
-          'clientCompanyName', 'clientLogoDataUrl', 'clientLogoUpdatedAt',
-          'managingCompanyName', 'managingLogoDataUrl', 'managingLogoUpdatedAt',
+          'clientCompanyName', 'clientLogoDataUrl', 'clientLogoPath', 'clientLogoUpdatedAt',
+          'managingCompanyName', 'managingLogoDataUrl', 'managingLogoPath', 'managingLogoUpdatedAt',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == orgId &&
@@ -152,14 +199,29 @@ service cloud.firestore {
         isOptionalString(data, 'segment', 100) &&
         isValidString(data.baseCurrency, 3, 10) &&
         isValidString(data.currentPeriod, 2, 20) &&
+        isOptionalString(data, 'timezone', 64) &&
+        (!('status' in data) || isOrgStatus(data.status)) &&
+        isOptionalString(data, 'requestedByUid', 128) &&
+        isOptionalString(data, 'requestedByName', 140) &&
+        isOptionalString(data, 'requestedByEmail', 160) &&
+        isOptionalString(data, 'approvedByUid', 128) &&
+        isOptionalString(data, 'approvedByName', 140) &&
+        isOptionalString(data, 'approvedAt', 64) &&
+        isOptionalString(data, 'rejectedAt', 64) &&
+        isOptionalString(data, 'rejectionReason', 1000) &&
+        isOptionalString(data, 'suspendedAt', 64) &&
+        isOptionalString(data, 'suspendedByUid', 128) &&
+        isOptionalString(data, 'suspensionReason', 1000) &&
         data.onboardingCompleted is bool &&
         isEnv(data.env) &&
         isValidId(data.ownerUid) &&
         isOptionalString(data, 'clientCompanyName', 160) &&
         isOptionalString(data, 'clientLogoDataUrl', 65536) &&
+        isOptionalString(data, 'clientLogoPath', 512) &&
         isOptionalString(data, 'clientLogoUpdatedAt', 64) &&
         isOptionalString(data, 'managingCompanyName', 160) &&
         isOptionalString(data, 'managingLogoDataUrl', 65536) &&
+        isOptionalString(data, 'managingLogoPath', 512) &&
         isOptionalString(data, 'managingLogoUpdatedAt', 64) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -167,7 +229,13 @@ service cloud.firestore {
 
     function isValidMember(data, orgId, memberUid) {
       return data.keys().hasAll(['id', 'organizationId', 'uid', 'name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'organizationId', 'uid', 'name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'lastAccess', 'inviteId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'uid', 'name', 'email', 'role', 'active', 'status',
+          'canExport', 'unitIds', 'projectIds', 'lastAccess', 'inviteId',
+          'approvedByUid', 'approvedByName', 'approvedAt',
+          'suspendedAt', 'suspendedByUid', 'suspensionReason',
+          'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.id) &&
         isValidId(data.organizationId) && data.organizationId == orgId &&
         isValidId(data.uid) && data.uid == memberUid &&
@@ -175,24 +243,32 @@ service cloud.firestore {
         isValidString(data.email, 3, 160) &&
         isRole(data.role) &&
         data.active is bool &&
+        (!('status' in data) || isMemberStatus(data.status)) &&
         data.canExport is bool &&
         isBoundedStringArray(data.unitIds, 50) &&
         isBoundedStringArray(data.projectIds, 200) &&
         isOptionalString(data, 'lastAccess', 64) &&
         isOptionalString(data, 'inviteId', 128) &&
+        isOptionalString(data, 'approvedByUid', 128) &&
+        isOptionalString(data, 'approvedByName', 140) &&
+        isOptionalString(data, 'approvedAt', 64) &&
+        isOptionalString(data, 'suspendedAt', 64) &&
+        isOptionalString(data, 'suspendedByUid', 128) &&
+        isOptionalString(data, 'suspensionReason', 1000) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidDirectoryMember(data, orgId, memberUid) {
       return data.keys().hasAll(['id', 'organizationId', 'uid', 'name', 'role', 'active', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'organizationId', 'uid', 'name', 'role', 'active', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'uid', 'name', 'role', 'active', 'status', 'unitIds', 'projectIds', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.organizationId) && data.organizationId == orgId &&
         isValidId(data.uid) && data.uid == memberUid &&
         isValidString(data.name, 1, 140) &&
         isRole(data.role) &&
         data.active is bool &&
+        (!('status' in data) || isMemberStatus(data.status)) &&
         isBoundedStringArray(data.unitIds, 50) &&
         isBoundedStringArray(data.projectIds, 200) &&
         data.createdAt is timestamp &&
@@ -215,6 +291,140 @@ service cloud.firestore {
         isBoundedStringArray(data.projectIds, 200) &&
         data.active is bool &&
         isValidId(data.createdByUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrgRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'organizationId', 'orgCode', 'orgName', 'env', 'baseCurrency', 'timezone', 'requesterUid', 'requesterName', 'requesterEmail', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'orgCode', 'orgName', 'taxId', 'segment', 'baseCurrency', 'timezone', 'env',
+          'requesterUid', 'requesterName', 'requesterEmail', 'authMethod',
+          'status', 'designatedAdminUid', 'designatedAdminRole',
+          'reviewedByUid', 'reviewedByName', 'reviewedAt', 'decisionJustification',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == requestId &&
+        isValidId(data.organizationId) &&
+        isValidString(data.orgCode, 2, 32) &&
+        isValidString(data.orgName, 2, 160) &&
+        isOptionalString(data, 'taxId', 40) &&
+        isOptionalString(data, 'segment', 100) &&
+        isValidString(data.baseCurrency, 3, 10) &&
+        isValidString(data.timezone, 2, 64) &&
+        isEnv(data.env) &&
+        isValidId(data.requesterUid) &&
+        isValidString(data.requesterName, 1, 140) &&
+        isValidString(data.requesterEmail, 3, 160) &&
+        isOptionalString(data, 'authMethod', 32) &&
+        isRequestStatus(data.status) &&
+        isOptionalString(data, 'designatedAdminUid', 128) &&
+        (!('designatedAdminRole' in data) || data.designatedAdminRole == null || isRole(data.designatedAdminRole)) &&
+        isOptionalString(data, 'reviewedByUid', 128) &&
+        isOptionalString(data, 'reviewedByName', 140) &&
+        isOptionalString(data, 'reviewedAt', 64) &&
+        isOptionalString(data, 'decisionJustification', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccessRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'organizationId', 'orgCode', 'orgName', 'env', 'requestType', 'requesterUid', 'requesterName', 'requesterEmail', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'orgCode', 'orgName', 'env', 'requestType',
+          'requesterUid', 'requesterName', 'requesterEmail', 'authMethod', 'requesterNote',
+          'status', 'assignedRole', 'canExport', 'unitIds', 'projectIds',
+          'reviewedByUid', 'reviewedByName', 'reviewedAt', 'decisionJustification',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == requestId &&
+        isValidId(data.organizationId) &&
+        isValidString(data.orgCode, 2, 32) &&
+        isValidString(data.orgName, 2, 160) &&
+        isEnv(data.env) &&
+        isValidString(data.requestType, 2, 48) &&
+        isValidId(data.requesterUid) &&
+        isValidString(data.requesterName, 1, 140) &&
+        isValidString(data.requesterEmail, 3, 160) &&
+        isOptionalString(data, 'authMethod', 32) &&
+        isOptionalString(data, 'requesterNote', 1000) &&
+        isRequestStatus(data.status) &&
+        (!('assignedRole' in data) || data.assignedRole == null || isRole(data.assignedRole)) &&
+        (!('canExport' in data) || data.canExport is bool) &&
+        (!('unitIds' in data) || isBoundedStringArray(data.unitIds, 50)) &&
+        (!('projectIds' in data) || isBoundedStringArray(data.projectIds, 200)) &&
+        isOptionalString(data, 'reviewedByUid', 128) &&
+        isOptionalString(data, 'reviewedByName', 140) &&
+        isOptionalString(data, 'reviewedAt', 64) &&
+        isOptionalString(data, 'decisionJustification', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformSettings(data, settingId) {
+      return data.keys().hasAll(['id', 'defaultTimezone', 'allowPublicOrgRegistration', 'allowPublicAccessRequests', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'defaultTimezone', 'allowPublicOrgRegistration', 'allowPublicAccessRequests', 'platformName', 'supportEmail', 'updatedByUid', 'updatedByName', 'updatedAt']) &&
+        isValidId(data.id) && data.id == settingId &&
+        isValidString(data.defaultTimezone, 2, 64) &&
+        data.allowPublicOrgRegistration is bool &&
+        data.allowPublicAccessRequests is bool &&
+        isOptionalString(data, 'platformName', 140) &&
+        isOptionalString(data, 'supportEmail', 160) &&
+        isOptionalString(data, 'updatedByUid', 128) &&
+        isOptionalString(data, 'updatedByName', 140) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformNotification(data, notifId) {
+      return data.keys().hasAll(['id', 'type', 'title', 'message', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'type', 'title', 'message', 'organizationId', 'orgName', 'relatedId', 'actorName', 'read', 'readAt', 'readByUid', 'createdAt']) &&
+        isValidId(data.id) && data.id == notifId &&
+        isValidString(data.type, 2, 64) &&
+        isValidString(data.title, 1, 200) &&
+        isValidString(data.message, 1, 2000) &&
+        isOptionalString(data, 'organizationId', 128) &&
+        isOptionalString(data, 'orgName', 160) &&
+        isOptionalString(data, 'relatedId', 128) &&
+        isOptionalString(data, 'actorName', 140) &&
+        data.read is bool &&
+        isOptionalString(data, 'readAt', 64) &&
+        isOptionalString(data, 'readByUid', 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrgNotification(data, orgId, notifId) {
+      return data.keys().hasAll(['id', 'organizationId', 'type', 'title', 'message', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'targetUid', 'targetRole', 'type', 'title', 'message', 'relatedId', 'actorName', 'read', 'readAt', 'createdAt']) &&
+        isValidId(data.id) && data.id == notifId &&
+        isValidId(data.organizationId) && data.organizationId == orgId &&
+        isOptionalString(data, 'targetUid', 128) &&
+        isOptionalString(data, 'targetRole', 40) &&
+        isValidString(data.type, 2, 64) &&
+        isValidString(data.title, 1, 200) &&
+        isValidString(data.message, 1, 2000) &&
+        isOptionalString(data, 'relatedId', 128) &&
+        isOptionalString(data, 'actorName', 140) &&
+        data.read is bool &&
+        isOptionalString(data, 'readAt', 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPlatformAuditLog(data, auditId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'actorRole', 'actionType', 'entityType', 'entityId', 'entityLabel', 'details', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actorName', 'actorRole', 'organizationId', 'orgName', 'actionType', 'entityType', 'entityId', 'entityLabel', 'details', 'previousValue', 'newValue', 'justification', 'createdAt']) &&
+        isValidId(data.id) && data.id == auditId &&
+        isValidId(data.actorUid) && data.actorUid == request.auth.uid &&
+        isValidString(data.actorName, 1, 140) &&
+        isValidString(data.actorRole, 1, 64) &&
+        isOptionalString(data, 'organizationId', 128) &&
+        isOptionalString(data, 'orgName', 160) &&
+        isValidString(data.actionType, 1, 80) &&
+        isValidString(data.entityType, 1, 80) &&
+        isValidString(data.entityId, 1, 128) &&
+        isValidString(data.entityLabel, 1, 240) &&
+        isValidString(data.details, 1, 2000) &&
+        isOptionalString(data, 'previousValue', 2000) &&
+        isOptionalString(data, 'newValue', 2000) &&
+        isOptionalString(data, 'justification', 2000) &&
         data.createdAt is timestamp;
     }
 
@@ -272,6 +482,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'organizationId', 'code', 'name', 'unitId', 'programId', 'description',
           'managerId', 'managerName', 'sponsor', 'startDate', 'expectedEndDate',
+          'baselineStartDate', 'baselineEndDate',
           'approvedBudget', 'currency', 'priority', 'status', 'physicalProgress',
           'financialProgress', 'archived', 'deletedAt', 'deletedById', 'deletedByName',
           'createdAt', 'updatedAt'
@@ -288,6 +499,8 @@ service cloud.firestore {
         isOptionalString(data, 'sponsor', 140) &&
         isOptionalString(data, 'startDate', 32) &&
         isOptionalString(data, 'expectedEndDate', 32) &&
+        isOptionalString(data, 'baselineStartDate', 32) &&
+        isOptionalString(data, 'baselineEndDate', 32) &&
         (!('approvedBudget' in data) || ((data.approvedBudget is int || data.approvedBudget is float) && data.approvedBudget >= 0)) &&
         isOptionalString(data, 'currency', 10) &&
         isValidString(data.priority, 1, 30) &&
@@ -570,17 +783,52 @@ service cloud.firestore {
     }
 
     match /admins/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || isPlatformAdmin());
       allow list, create, update, delete: if false;
     }
 
+    match /platformSettings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn();
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(settingId) && isPlatformAdmin() &&
+        isValidPlatformSettings(incoming(), settingId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isPlatformAdmin() &&
+        isValidPlatformSettings(incoming(), settingId) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /platformNotifications/{notifId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isValidId(notifId) && isVerifiedUser() &&
+        isValidPlatformNotification(incoming(), notifId) &&
+        incoming().read == false &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(notifId) && isPlatformAdmin() &&
+        isValidPlatformNotification(incoming(), notifId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'readByUid']);
+      allow delete: if isValidId(notifId) && isPlatformAdmin();
+    }
+
+    match /platformAuditLogs/{auditId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isValidId(auditId) && isVerifiedUser() &&
+        isValidPlatformAuditLog(incoming(), auditId) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
     match /userProfiles/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner(userId) || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
       allow create: if isValidId(userId) && isOwner(userId) &&
         isValidUserProfile(incoming(), userId) &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isOwner(userId) &&
+      allow update: if isValidId(userId) && (isOwner(userId) || isPlatformAdmin()) &&
         isValidUserProfile(incoming(), userId) &&
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time &&
@@ -589,13 +837,14 @@ service cloud.firestore {
     }
 
     match /userMemberships/{userId}/orgs/{orgId} {
-      allow get: if isValidId(userId) && isValidId(orgId) && isOwner(userId);
-      allow list: if isValidId(userId) && isOwner(userId);
+      allow get: if isValidId(userId) && isValidId(orgId) && (isOwner(userId) || isPlatformAdmin());
+      allow list: if isValidId(userId) && (isOwner(userId) || isPlatformAdmin());
       allow create: if isValidId(userId) && isValidId(orgId) && isVerifiedUser() &&
         isValidUserMembership(incoming(), orgId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          (isOwner(userId) && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO') ||
+          isPlatformAdmin() ||
+          (isOwner(userId) && isOrgOwner(orgId) && isTestOrg(orgId) && incoming().role == 'ADMINISTRATIVO') ||
           (isOwner(userId) && isOrgMember(orgId) && incoming().role == get(memberPath(orgId, userId)).data.role) ||
           isOrgAdmin(orgId)
         );
@@ -604,25 +853,110 @@ service cloud.firestore {
         incoming().organizationId == existing().organizationId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isOrgAdmin(orgId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['orgCode', 'orgName', 'role', 'active', 'updatedAt']);
-      allow delete: if isValidId(userId) && isValidId(orgId) && isOrgAdmin(orgId);
+        (isOrgAdmin(orgId) || isPlatformAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['orgCode', 'orgName', 'role', 'active', 'status', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(orgId) && (isOrgAdmin(orgId) || isPlatformAdmin());
     }
 
     match /orgDirectory/{orgCodeKey} {
       allow get: if isValidId(orgCodeKey) && isSignedIn();
-      allow list: if false;
+      allow list: if isPlatformAdmin();
       allow create: if isValidId(orgCodeKey) && isVerifiedUser() &&
         isValidOrgDirectory(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time && (
+          isPlatformAdmin() ||
+          incoming().env == 'TEST' ||
+          incoming().status == 'PENDING'
+        );
       allow update: if isValidId(orgCodeKey) && isVerifiedUser() &&
         isValidOrgDirectory(incoming()) &&
         incoming().organizationId == existing().organizationId &&
         incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt && (
+          (isOrgAdmin(existing().organizationId) && incoming().diff(existing()).affectedKeys().hasOnly(['name'])) ||
+          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'statusReason', 'taxId']))
+        );
+      allow delete: if isPlatformAdmin();
+    }
+
+    match /taxIdDirectory/{taxKey} {
+      allow get: if isValidId(taxKey) && isSignedIn();
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(taxKey) && isVerifiedUser() &&
+        isValidTaxIdDirectory(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time && (
+          isPlatformAdmin() ||
+          incoming().status == 'PENDING'
+        );
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /orgRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isPlatformAdmin() ||
+        (isVerifiedUser() && existing().requesterUid == request.auth.uid)
+      );
+      allow list: if isPlatformAdmin() ||
+        (isVerifiedUser() && existing().requesterUid == request.auth.uid);
+      allow create: if isValidId(requestId) && isVerifiedUser() &&
+        isValidOrgRequest(incoming(), requestId) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId) && isPlatformAdmin() &&
+        isValidOrgRequest(incoming(), requestId) &&
+        incoming().id == existing().id &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().requesterUid == existing().requesterUid &&
         incoming().createdAt == existing().createdAt &&
-        isOrgAdmin(existing().organizationId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'designatedAdminUid', 'designatedAdminRole',
+          'reviewedByUid', 'reviewedByName', 'reviewedAt', 'decisionJustification', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /accessRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isPlatformAdmin() ||
+        (isVerifiedUser() && existing().requesterUid == request.auth.uid) ||
+        isOrgAdmin(existing().organizationId)
+      );
+      allow list: if isPlatformAdmin() ||
+        (isVerifiedUser() && existing().requesterUid == request.auth.uid) ||
+        isOrgAdmin(existing().organizationId);
+      allow create: if isValidId(requestId) && isVerifiedUser() &&
+        isValidAccessRequest(incoming(), requestId) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        (!('assignedRole' in incoming()) || incoming().assignedRole == null) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId) && isVerifiedUser() &&
+        isValidAccessRequest(incoming(), requestId) &&
+        incoming().id == existing().id &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (
+            (isPlatformAdmin() || isOrgAdmin(existing().organizationId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'assignedRole', 'canExport', 'unitIds', 'projectIds',
+              'reviewedByUid', 'reviewedByName', 'reviewedAt', 'decisionJustification', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().requesterUid == request.auth.uid &&
+            existing().status == 'PENDING' &&
+            incoming().status == 'CANCELLED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
       allow delete: if false;
     }
 
@@ -630,13 +964,17 @@ service cloud.firestore {
     // Organizations & Isolated Tenant Subcollections
     // =========================================================================
     match /organizations/{orgId} {
-      allow get: if isValidId(orgId) && (isOrgMember(orgId) || isOrgOwner(orgId));
-      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow get: if isValidId(orgId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isPlatformAdmin());
+      allow list: if isPlatformAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid);
       allow create: if isValidId(orgId) && isVerifiedUser() &&
         isValidOrganization(incoming(), orgId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isPlatformAdmin() ||
+          incoming().env == 'TEST' ||
+          (incoming().status == 'PENDING' && incoming().onboardingCompleted == false)
+        );
       allow update: if isValidId(orgId) && isVerifiedUser() &&
         isValidOrganization(incoming(), orgId) &&
         incoming().id == existing().id &&
@@ -644,27 +982,37 @@ service cloud.firestore {
         incoming().env == existing().env &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        isOrgAdmin(orgId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod', 'onboardingCompleted',
-          'clientCompanyName', 'clientLogoDataUrl', 'clientLogoUpdatedAt',
-          'managingCompanyName', 'managingLogoDataUrl', 'managingLogoUpdatedAt',
-          'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod', 'timezone', 'onboardingCompleted',
+            'clientCompanyName', 'clientLogoDataUrl', 'clientLogoPath', 'clientLogoUpdatedAt',
+            'managingCompanyName', 'managingLogoDataUrl', 'managingLogoPath', 'managingLogoUpdatedAt',
+            'updatedAt'
+          ])) ||
+          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'taxId', 'segment', 'baseCurrency', 'currentPeriod', 'timezone', 'onboardingCompleted',
+            'status', 'approvedByUid', 'approvedByName', 'approvedAt',
+            'rejectedAt', 'rejectionReason', 'suspendedAt', 'suspendedByUid', 'suspensionReason',
+            'clientCompanyName', 'clientLogoDataUrl', 'clientLogoPath', 'clientLogoUpdatedAt',
+            'managingCompanyName', 'managingLogoDataUrl', 'managingLogoPath', 'managingLogoUpdatedAt',
+            'updatedAt'
+          ]))
+        );
       allow delete: if false;
 
       match /members/{memberUid} {
-        allow get: if isValidId(orgId) && isValidId(memberUid) && (isOrgAdmin(orgId) || isOwner(memberUid));
-        allow list: if isValidId(orgId) && isOrgAdmin(orgId);
+        allow get: if isValidId(orgId) && isValidId(memberUid) && (isOrgAdmin(orgId) || isOwner(memberUid) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgAdmin(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
           isValidMember(incoming(), orgId, memberUid) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time && (
-            (memberUid == request.auth.uid && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO' && incoming().active == true) ||
+            isPlatformAdmin() ||
+            (memberUid == request.auth.uid && isOrgOwner(orgId) && isTestOrg(orgId) && incoming().role == 'ADMINISTRATIVO' && incoming().active == true) ||
             isOrgAdmin(orgId) ||
             (
               memberUid == request.auth.uid &&
+              isOrgActive(orgId) &&
               ('inviteId' in incoming()) &&
               isValidId(incoming().inviteId) &&
               exists(/databases/$(database)/documents/organizations/$(orgId)/invites/$(incoming().inviteId)) &&
@@ -680,22 +1028,27 @@ service cloud.firestore {
           incoming().uid == existing().uid &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time && (
-            (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'active', 'canExport', 'unitIds', 'projectIds', 'lastAccess', 'updatedAt'])) ||
+            ((isOrgAdmin(orgId) || isPlatformAdmin()) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'role', 'active', 'status', 'canExport', 'unitIds', 'projectIds', 'lastAccess',
+              'approvedByUid', 'approvedByName', 'approvedAt',
+              'suspendedAt', 'suspendedByUid', 'suspensionReason', 'updatedAt'
+            ])) ||
             (isOwner(memberUid) && isOrgMember(orgId) && incoming().role == existing().role && incoming().active == existing().active && incoming().canExport == existing().canExport && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'lastAccess', 'updatedAt']))
           );
         allow delete: if false;
       }
 
       match /directory/{memberUid} {
-        allow get: if isValidId(orgId) && isValidId(memberUid) && isOrgMember(orgId);
-        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow get: if isValidId(orgId) && isValidId(memberUid) && (isOrgMember(orgId) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgMember(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
           isValidDirectoryMember(incoming(), orgId, memberUid) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time && (
-            (memberUid == request.auth.uid && isOrgOwner(orgId) && incoming().role == 'ADMINISTRATIVO') ||
+            isPlatformAdmin() ||
+            (memberUid == request.auth.uid && isOrgOwner(orgId) && isTestOrg(orgId) && incoming().role == 'ADMINISTRATIVO') ||
             isOrgAdmin(orgId) ||
-            (memberUid == request.auth.uid && existsAfter(memberPath(orgId, memberUid)))
+            (memberUid == request.auth.uid && isOrgActive(orgId) && existsAfter(memberPath(orgId, memberUid)))
           );
         allow update: if isValidId(orgId) && isValidId(memberUid) && isVerifiedUser() &&
           isValidDirectoryMember(incoming(), orgId, memberUid) &&
@@ -704,38 +1057,66 @@ service cloud.firestore {
           incoming().uid == existing().uid &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isOrgAdmin(orgId) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'active', 'unitIds', 'projectIds', 'updatedAt']);
+          (isOrgAdmin(orgId) || isPlatformAdmin()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'active', 'status', 'unitIds', 'projectIds', 'updatedAt']);
         allow delete: if false;
+      }
+
+      match /notifications/{notifId} {
+        allow get: if isValidId(orgId) && isValidId(notifId) && (
+          isPlatformAdmin() ||
+          isOrgAdmin(orgId) ||
+          (isOrgMember(orgId) && existing().targetUid == request.auth.uid)
+        );
+        allow list: if isValidId(orgId) && (
+          isPlatformAdmin() ||
+          isOrgAdmin(orgId) ||
+          (isOrgMember(orgId) && existing().targetUid == request.auth.uid)
+        );
+        allow create: if isValidId(orgId) && isValidId(notifId) && isVerifiedUser() &&
+          isValidOrgNotification(incoming(), orgId, notifId) &&
+          incoming().createdAt == request.time && (
+            isPlatformAdmin() ||
+            isOrgAdmin(orgId) ||
+            (incoming().targetRole == 'ADMINISTRATIVO' && incoming().read == false)
+          );
+        allow update: if isValidId(orgId) && isValidId(notifId) && isVerifiedUser() &&
+          isValidOrgNotification(incoming(), orgId, notifId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdAt == existing().createdAt &&
+          (isPlatformAdmin() || isOrgAdmin(orgId) || (isOrgMember(orgId) && existing().targetUid == request.auth.uid)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt']);
+        allow delete: if isValidId(orgId) && isValidId(notifId) && (isOrgAdmin(orgId) || isPlatformAdmin());
       }
 
       match /invites/{inviteId} {
         allow get: if isValidId(orgId) && isValidId(inviteId) && (
-          isOrgAdmin(orgId) ||
+          isOrgAdmin(orgId) || isPlatformAdmin() ||
           (isVerifiedUser() && existing().email == request.auth.token.email)
         );
         allow list: if isValidId(orgId) && (
-          isOrgAdmin(orgId) ||
+          isOrgAdmin(orgId) || isPlatformAdmin() ||
           (isVerifiedUser() && existing().email == request.auth.token.email)
         );
         allow create: if isValidId(orgId) && isValidId(inviteId) && isVerifiedUser() &&
           isValidInvite(incoming(), orgId, inviteId) &&
-          isOrgAdmin(orgId) &&
+          (isOrgAdmin(orgId) || isPlatformAdmin()) &&
           incoming().createdByUid == request.auth.uid &&
           incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isValidId(orgId) && isValidId(inviteId) && (
-          isOrgAdmin(orgId) ||
+          isOrgAdmin(orgId) || isPlatformAdmin() ||
           (isVerifiedUser() && existing().email == request.auth.token.email)
         );
       }
 
       match /units/{unitId} {
-        allow get: if isValidId(orgId) && isValidId(unitId) && isOrgMember(orgId);
-        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow get: if isValidId(orgId) && isValidId(unitId) && (isOrgMember(orgId) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgMember(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(unitId) && isVerifiedUser() &&
           isValidUnit(incoming(), orgId, unitId) &&
-          isOrgAdmin(orgId) &&
+          (isOrgAdmin(orgId) || isPlatformAdmin()) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
         allow update: if isValidId(orgId) && isValidId(unitId) && isVerifiedUser() &&
@@ -744,17 +1125,17 @@ service cloud.firestore {
           incoming().organizationId == existing().organizationId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isOrgAdmin(orgId) &&
+          (isOrgAdmin(orgId) || isPlatformAdmin()) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'description', 'responsibleName', 'status', 'updatedAt']);
-        allow delete: if isValidId(orgId) && isValidId(unitId) && isOrgAdmin(orgId);
+        allow delete: if isValidId(orgId) && isValidId(unitId) && (isOrgAdmin(orgId) || isPlatformAdmin());
       }
 
       match /exchangeRates/{currency} {
-        allow get: if isValidId(orgId) && isValidId(currency) && isOrgMember(orgId);
-        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow get: if isValidId(orgId) && isValidId(currency) && (isOrgMember(orgId) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgMember(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(currency) && isVerifiedUser() &&
           isValidExchangeRate(incoming(), orgId, currency) &&
-          isOrgMember(orgId) &&
+          (isOrgMember(orgId) || isPlatformAdmin()) &&
           incoming().updatedAt == request.time;
         allow update: if isValidId(orgId) && isValidId(currency) && isVerifiedUser() &&
           isValidExchangeRate(incoming(), orgId, currency) &&
@@ -762,7 +1143,7 @@ service cloud.firestore {
           incoming().organizationId == existing().organizationId &&
           incoming().currency == existing().currency &&
           incoming().updatedAt == request.time &&
-          isOrgMember(orgId) &&
+          (isOrgMember(orgId) || isPlatformAdmin()) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['rateToBase', 'updatedBy', 'updatedAt']);
         allow delete: if false;
       }
@@ -791,8 +1172,8 @@ service cloud.firestore {
       }
 
       match /projects/{projectId} {
-        allow get: if isValidId(orgId) && isValidId(projectId) && isOrgMember(orgId);
-        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow get: if isValidId(orgId) && isValidId(projectId) && (isOrgMember(orgId) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgMember(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(projectId) && isVerifiedUser() &&
           isValidProject(incoming(), orgId, projectId) &&
           isOrgAdmin(orgId) &&
@@ -807,7 +1188,8 @@ service cloud.firestore {
           incoming().updatedAt == request.time && (
             (isOrgAdmin(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'code', 'name', 'unitId', 'programId', 'description', 'managerId', 'managerName',
-              'sponsor', 'startDate', 'expectedEndDate', 'approvedBudget', 'currency',
+              'sponsor', 'startDate', 'expectedEndDate', 'baselineStartDate', 'baselineEndDate',
+              'approvedBudget', 'currency',
               'priority', 'status', 'physicalProgress', 'financialProgress', 'archived',
               'deletedAt', 'deletedById', 'deletedByName', 'updatedAt'
             ])) ||
@@ -1033,11 +1415,11 @@ service cloud.firestore {
       }
 
       match /auditLogs/{auditId} {
-        allow get: if isValidId(orgId) && isValidId(auditId) && isOrgMember(orgId);
-        allow list: if isValidId(orgId) && isOrgMember(orgId);
+        allow get: if isValidId(orgId) && isValidId(auditId) && (isOrgEditor(orgId) || isPlatformAdmin());
+        allow list: if isValidId(orgId) && (isOrgEditor(orgId) || isPlatformAdmin());
         allow create: if isValidId(orgId) && isValidId(auditId) && isVerifiedUser() &&
           isValidAuditLog(incoming(), orgId, auditId) &&
-          (isOrgMember(orgId) || isOrgOwner(orgId)) &&
+          (isOrgMember(orgId) || isOrgOwner(orgId) || isPlatformAdmin()) &&
           incoming().createdAt == request.time;
         allow update, delete: if false;
       }

@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { Plus, ArrowLeft, Archive, Trash2, Edit3, CheckCircle2 } from 'lucide-react';
-import { formatCurrency, formatDateBR, formatDateTimeBR, getStatusBadgeClass } from '../../lib/formatters';
+import {
+  calculateScheduleVarianceDays,
+  formatCurrency,
+  formatDateBR,
+  formatDateTimeBR,
+  formatExpectedDeviation,
+  getStatusBadgeClass,
+} from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
 import {
   createDeliverableInFirestore,
@@ -13,6 +20,7 @@ import {
 } from '../../lib/ppmService';
 import type { PortfolioSnapshot, Project, ProjectPriority, ProjectStatus, UserAccount } from '../../types/ppm';
 import { CURRENCIES, PROJECT_STATUSES } from '../../types/ppm';
+import { DecimalInput } from '../ui/DecimalInput';
 import { Modal } from '../ui/ToastAndModal';
 
 export function ProjectsModule({
@@ -59,7 +67,9 @@ export function ProjectsModule({
     sponsor: '',
     startDate: '',
     expectedEndDate: '',
-    approvedBudget: '0',
+    baselineStartDate: '',
+    baselineEndDate: '',
+    approvedBudget: 0,
     currency: snapshot.organization.baseCurrency,
     priority: 'Média' as ProjectPriority,
     status: 'Não iniciado' as ProjectStatus,
@@ -90,7 +100,9 @@ export function ProjectsModule({
       sponsor: '',
       startDate: new Date().toISOString().slice(0, 10),
       expectedEndDate: '',
-      approvedBudget: '0',
+      baselineStartDate: '',
+      baselineEndDate: '',
+      approvedBudget: 0,
       currency: snapshot.organization.baseCurrency,
       priority: 'Média',
       status: 'Não iniciado',
@@ -113,7 +125,9 @@ export function ProjectsModule({
       sponsor: p.sponsor,
       startDate: p.startDate,
       expectedEndDate: p.expectedEndDate,
-      approvedBudget: String(p.approvedBudget),
+      baselineStartDate: p.baselineStartDate ?? '',
+      baselineEndDate: p.baselineEndDate ?? '',
+      approvedBudget: p.approvedBudget,
       currency: p.currency,
       priority: p.priority,
       status: p.status,
@@ -131,6 +145,8 @@ export function ProjectsModule({
         ...form,
         programId: form.programId || null,
         managerId: form.managerId || null,
+        baselineStartDate: form.baselineStartDate || undefined,
+        baselineEndDate: form.baselineEndDate || undefined,
         approvedBudget: Number(form.approvedBudget) || 0,
         physicalProgress: Number(form.physicalProgress) || 0,
         financialProgress: Number(form.financialProgress) || 0,
@@ -316,6 +332,7 @@ export function ProjectsModule({
                 <th className="text-left px-4 py-3 font-semibold">{tr('Unidade', 'Unit')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Programa', 'Program')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Gerente', 'Manager')}</th>
+                <th className="text-left px-4 py-3 font-semibold">{tr('Linha de Base / Prev.', 'Baseline / Forecast')}</th>
                 <th className="text-right px-4 py-3 font-semibold">{tr('Orçamento', 'Budget')}</th>
                 <th className="text-right px-4 py-3 font-semibold">{tr('Físico', 'Physical')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Status', 'Status')}</th>
@@ -325,12 +342,14 @@ export function ProjectsModule({
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {visibleProjects.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
                     {tr('Nenhum projeto cadastrado para os critérios selecionados.', 'No projects match the selected criteria.')}
                   </td>
                 </tr>
               ) : (
-                visibleProjects.map((p) => (
+                visibleProjects.map((p) => {
+                  const schedVar = calculateScheduleVarianceDays(p.expectedEndDate, p.baselineEndDate);
+                  return (
                   <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-3">
                       <button
@@ -348,6 +367,27 @@ export function ProjectsModule({
                       {p.programId ? progMap.get(p.programId)?.name ?? '—' : tr('Independente', 'Independent')}
                     </td>
                     <td className="px-4 py-3">{p.managerName || '—'}</td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <div className="font-mono text-[11px]">
+                        {p.baselineEndDate ? `LB: ${formatDateBR(p.baselineEndDate, lang)}` : 'LB: —'}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-500">
+                        {p.expectedEndDate ? `Prev: ${formatDateBR(p.expectedEndDate, lang)}` : 'Prev: —'}
+                        {schedVar !== null && (
+                          <span
+                            className={`ml-1.5 font-semibold ${
+                              schedVar > 0
+                                ? 'text-red-600 dark:text-red-400'
+                                : schedVar < 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            ({schedVar > 0 ? `+${schedVar}d` : `${schedVar}d`})
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className="px-4 py-3 text-right tabular-figures">
                       {formatCurrency(p.approvedBudget, p.currency, lang)}
                     </td>
@@ -399,7 +439,8 @@ export function ProjectsModule({
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -546,12 +587,10 @@ export function ProjectsModule({
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">{tr('Orçamento Aprovado', 'Approved Budget')}</label>
-              <input
-                type="number"
-                min="0"
+              <DecimalInput
                 disabled={!isAdmin && Boolean(editing)}
                 value={form.approvedBudget}
-                onChange={(e) => setForm({ ...form, approvedBudget: e.target.value })}
+                onChange={(val) => setForm({ ...form, approvedBudget: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>
@@ -569,6 +608,33 @@ export function ProjectsModule({
                   </option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div>
+              <label className="block text-xs font-medium mb-1">
+                {tr('Linha de Base — Data de Início', 'Baseline — Start Date')}
+              </label>
+              <input
+                type="date"
+                disabled={!isAdmin}
+                value={form.baselineStartDate}
+                onChange={(e) => setForm({ ...form, baselineStartDate: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">
+                {tr('Linha de Base — Data de Término', 'Baseline — End Date')}
+              </label>
+              <input
+                type="date"
+                disabled={!isAdmin}
+                value={form.baselineEndDate}
+                onChange={(e) => setForm({ ...form, baselineEndDate: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm disabled:opacity-60"
+              />
             </div>
           </div>
 
@@ -877,7 +943,7 @@ function ProjectDetailPage({
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             {project.description || tr('Sem descrição cadastrada.', 'No description provided.')}
           </p>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
             <div>
               <div className="text-slate-500">{tr('Gerente', 'Manager')}</div>
               <div className="font-semibold">{project.managerName || '—'}</div>
@@ -893,6 +959,33 @@ function ProjectDetailPage({
             <div>
               <div className="text-slate-500">{tr('Previsão Término', 'Expected End')}</div>
               <div className="font-mono">{formatDateBR(project.expectedEndDate, lang)}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">{tr('Linha de Base (Início)', 'Baseline Start')}</div>
+              <div className="font-mono">{formatDateBR(project.baselineStartDate, lang)}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">{tr('Linha de Base (Término)', 'Baseline End')}</div>
+              <div className="font-mono">
+                {formatDateBR(project.baselineEndDate, lang)}
+                {(() => {
+                  const sv = calculateScheduleVarianceDays(project.expectedEndDate, project.baselineEndDate);
+                  if (sv === null) return null;
+                  return (
+                    <span
+                      className={`ml-1.5 text-[11px] font-semibold ${
+                        sv > 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : sv < 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      ({sv > 0 ? `+${sv}d` : `${sv}d`})
+                    </span>
+                  );
+                })()}
+              </div>
             </div>
           </div>
         </div>
@@ -929,28 +1022,36 @@ function ProjectDetailPage({
         <h2 className="text-sm font-bold text-[#0F2942] dark:text-white mb-4">
           {tr('3. Situação Financeira', '3. Financial Status')} ({fin?.currency ?? project.currency})
         </h2>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
           {[
             ['Budget', fin?.budget ?? project.approvedBudget, 'text-slate-900 dark:text-white'],
             ['YTD (Booked)', fin?.ytdBooked ?? 0, 'text-slate-700 dark:text-slate-200'],
             ['Committed', fin?.committed ?? 0, 'text-sky-700 dark:text-sky-400'],
             ['Remaining to Commit', fin?.remainingToCommit ?? 0, 'text-slate-700 dark:text-slate-200'],
             ['Forecast', fin?.forecast ?? project.approvedBudget, 'text-[#0F2942] dark:text-white font-bold'],
-            [
-              tr('Desvio Esperado', 'Expected Deviation'),
-              fin?.expectedDeviation ?? 0,
-              (fin?.expectedDeviation ?? 0) > 0
-                ? 'text-red-600 font-bold'
-                : 'text-emerald-600 font-bold',
-            ],
           ].map(([label, val, cls]) => (
-            <div key={String(label)} className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] text-slate-500">{label}</div>
-              <div className={`text-sm font-mono tabular-figures mt-1 ${cls}`}>
+            <div key={String(label)} className="min-w-0 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500 truncate">{label}</div>
+              <div className={`text-sm sm:text-base font-mono tabular-nums whitespace-nowrap mt-1 ${cls}`}>
                 {formatCurrency(Number(val), fin?.currency ?? project.currency, lang)}
               </div>
             </div>
           ))}
+          {(() => {
+            const dev = formatExpectedDeviation(
+              fin?.expectedDeviation ?? 0,
+              fin?.currency ?? project.currency,
+              lang,
+            );
+            return (
+              <div className="min-w-0 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500 truncate">{tr('Desvio Esperado', 'Expected Deviation')}</div>
+                <div className={`text-sm sm:text-base font-mono tabular-nums whitespace-nowrap font-bold mt-1 ${dev.colorClass}`}>
+                  {dev.text}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 

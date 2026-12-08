@@ -93,11 +93,32 @@ const ENUM_TRANSLATIONS_EN: Record<string, string> = {
   // FX / Sandbox labels
   'Mercado em Tempo Real': 'Live Market FX',
   'PMO Sandbox': 'PMO Sandbox',
+
+  // Governance / Access statuses
+  PENDING: 'Pending',
+  ACTIVE: 'Active',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  SUSPENDED: 'Suspended',
+  CANCELLED: 'Cancelled',
+  NEW_ORG_FIRST_ACCESS: 'New Organization / First Access',
+  JOIN_EXISTING_ORG: 'Access Request',
+};
+
+const ENUM_TRANSLATIONS_PT: Record<string, string> = {
+  PENDING: 'Pendente',
+  ACTIVE: 'Ativo',
+  APPROVED: 'Aprovado',
+  REJECTED: 'Rejeitado',
+  SUSPENDED: 'Suspenso',
+  CANCELLED: 'Cancelado',
+  NEW_ORG_FIRST_ACCESS: 'Nova Organização / Primeiro Acesso',
+  JOIN_EXISTING_ORG: 'Solicitação de Acesso',
 };
 
 export function translateEnum(val: string | null | undefined, lang: Language): string {
   if (!val) return '—';
-  if (lang === 'pt') return val;
+  if (lang === 'pt') return ENUM_TRANSLATIONS_PT[val] ?? val;
   return ENUM_TRANSLATIONS_EN[val] ?? val;
 }
 
@@ -152,11 +173,7 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
   const tr = useCallback((pt: string, en: string) => (lang === 'en' ? en : pt), [lang]);
 
   const trEnum = useCallback(
-    (val: string | null | undefined) => {
-      if (!val) return '—';
-      if (lang === 'pt') return val;
-      return ENUM_TRANSLATIONS_EN[val] ?? val;
-    },
+    (val: string | null | undefined) => translateEnum(val, lang),
     [lang],
   );
 

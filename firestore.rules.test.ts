@@ -105,4 +105,19 @@ export const DIRTY_DOZEN_SECURITY_TESTS: SecurityTestCase[] = [
     payload: { deletedAt: '2026-12-06T00:00:00Z' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '13. Viewer Audit Log Read Blocked',
+    operation: 'list',
+    path: '/organizations/org-1/auditLogs',
+    auth: { uid: 'user-viewer', email: 'v@org.com', email_verified: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '14. Self-Approved Pending Org Membership Blocked',
+    operation: 'create',
+    path: '/organizations/org-official-1/members/requester-uid',
+    auth: { uid: 'requester-uid', email: 'req@company.com', email_verified: true },
+    payload: { id: 'requester-uid', organizationId: 'org-official-1', uid: 'requester-uid', role: 'ADMINISTRATIVO', active: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

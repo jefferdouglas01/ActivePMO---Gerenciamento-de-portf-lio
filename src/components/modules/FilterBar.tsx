@@ -3,7 +3,7 @@ import { RotateCcw } from 'lucide-react';
 import { useLanguage } from '../../lib/i18n';
 import type { DashboardFilters, PortfolioSnapshot } from '../../types/ppm';
 import { PROJECT_STATUSES } from '../../types/ppm';
-import { getAvailablePeriods } from '../../lib/formatters';
+import { formatIsoWeekLabel, getAvailablePeriods } from '../../lib/formatters';
 
 export function FilterBar({
   snapshot,
@@ -16,7 +16,7 @@ export function FilterBar({
   onChange: (next: DashboardFilters) => void;
   onReset: () => void;
 }) {
-  const { tr, trEnum } = useLanguage();
+  const { lang, tr, trEnum } = useLanguage();
   const periods = getAvailablePeriods(snapshot);
   const responsibles = Array.from(
     new Set(snapshot.projects.map((p) => p.managerName).filter(Boolean)),
@@ -43,7 +43,7 @@ export function FilterBar({
           >
             {periods.map((per) => (
               <option key={per} value={per}>
-                {per}
+                {formatIsoWeekLabel(per, lang)}
               </option>
             ))}
           </select>

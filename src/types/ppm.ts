@@ -2,6 +2,12 @@ export type AppEnvironment = 'TEST' | 'OFFICIAL';
 
 export type UserRole = 'ADMINISTRATIVO' | 'USUÁRIO' | 'VISUALIZADOR';
 
+export type OrganizationStatus = 'PENDING' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED';
+
+export type MemberStatus = 'PENDING' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED';
+
+export type ApprovalRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+
 export type UnitStatus = 'Ativa' | 'Inativa';
 
 export type ProjectStatus =
@@ -50,6 +56,19 @@ export type DecisionStatus =
   | 'Em andamento'
   | 'Concluída';
 
+export const ORGANIZATION_TIMEZONES = [
+  'America/Sao_Paulo',
+  'America/Manaus',
+  'America/Fortaleza',
+  'America/Belem',
+  'America/Cuiaba',
+  'America/Rio_Branco',
+  'America/New_York',
+  'Europe/Lisbon',
+  'Europe/London',
+  'UTC',
+] as const;
+
 export interface Organization {
   id: string;
   code: string;
@@ -58,14 +77,31 @@ export interface Organization {
   segment: string;
   baseCurrency: string;
   currentPeriod: string;
+  timezone?: string;
+  status?: OrganizationStatus;
+  env?: AppEnvironment;
+  ownerUid?: string;
+  requestedByUid?: string;
+  requestedByName?: string;
+  requestedByEmail?: string;
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAt?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  suspendedAt?: string | null;
+  suspendedByUid?: string | null;
+  suspensionReason?: string | null;
   onboardingCompleted: boolean;
   clientCompanyName?: string;
   clientLogoDataUrl?: string;
+  clientLogoPath?: string;
   clientLogoUpdatedAt?: string | null;
   managingCompanyName?: string;
   managingLogoDataUrl?: string;
   managingLogoUpdatedAt?: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type ReportTypeId =
@@ -115,10 +151,17 @@ export interface UserAccount {
   email: string;
   role: UserRole;
   active: boolean;
+  status?: MemberStatus;
   canExport: boolean;
   unitIds: string[];
   projectIds: string[];
   lastAccess: string | null;
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAt?: string | null;
+  suspendedAt?: string | null;
+  suspendedByUid?: string | null;
+  suspensionReason?: string | null;
   createdAt: string;
 }
 
@@ -161,6 +204,8 @@ export interface Project {
   sponsor: string;
   startDate: string;
   expectedEndDate: string;
+  baselineStartDate?: string;
+  baselineEndDate?: string;
   approvedBudget: number;
   currency: string;
   priority: ProjectPriority;
@@ -355,6 +400,137 @@ export interface AuditLog {
   createdAt: string;
 }
 
+export interface OrgApprovalRequest {
+  id: string;
+  organizationId: string;
+  orgCode: string;
+  orgName: string;
+  taxId?: string;
+  segment?: string;
+  baseCurrency: string;
+  timezone: string;
+  env: AppEnvironment;
+  requesterUid: string;
+  requesterName: string;
+  requesterEmail: string;
+  authMethod?: string;
+  status: ApprovalRequestStatus;
+  designatedAdminUid?: string | null;
+  designatedAdminRole?: UserRole | null;
+  reviewedByUid?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: string | null;
+  decisionJustification?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccessRequest {
+  id: string;
+  organizationId: string;
+  orgCode: string;
+  orgName: string;
+  env: AppEnvironment;
+  requestType: 'NEW_ORG_FIRST_ACCESS' | 'JOIN_EXISTING_ORG' | string;
+  requesterUid: string;
+  requesterName: string;
+  requesterEmail: string;
+  authMethod?: string;
+  requesterNote?: string;
+  status: ApprovalRequestStatus;
+  assignedRole?: UserRole | null;
+  canExport?: boolean;
+  unitIds?: string[];
+  projectIds?: string[];
+  reviewedByUid?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: string | null;
+  decisionJustification?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlatformSettings {
+  id: string;
+  defaultTimezone: string;
+  allowPublicOrgRegistration: boolean;
+  allowPublicAccessRequests: boolean;
+  platformName?: string;
+  supportEmail?: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+  updatedAt: string;
+}
+
+export interface PlatformNotification {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  organizationId?: string;
+  orgName?: string;
+  relatedId?: string;
+  actorName?: string;
+  read: boolean;
+  readAt?: string | null;
+  readByUid?: string | null;
+  createdAt: string;
+}
+
+export interface OrgNotification {
+  id: string;
+  organizationId: string;
+  targetUid?: string | null;
+  targetRole?: UserRole | null;
+  type: string;
+  title: string;
+  message: string;
+  relatedId?: string;
+  actorName?: string;
+  read: boolean;
+  readAt?: string | null;
+  createdAt: string;
+}
+
+export interface PlatformAuditLog {
+  id: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  organizationId?: string;
+  orgName?: string;
+  actionType: string;
+  entityType: string;
+  entityId: string;
+  entityLabel: string;
+  details: string;
+  previousValue?: string;
+  newValue?: string;
+  justification?: string;
+  createdAt: string;
+}
+
+export interface PendingAccessResolution {
+  status: 'PENDING' | 'REJECTED' | 'SUSPENDED' | 'NO_MEMBERSHIP';
+  reason?: string;
+  orgName?: string;
+  orgCode?: string;
+  orgStatus?: OrganizationStatus;
+  memberStatus?: MemberStatus;
+  orgRequests: OrgApprovalRequest[];
+  accessRequests: AccessRequest[];
+}
+
+export interface PlatformConsoleSnapshot {
+  organizations: Organization[];
+  orgRequests: OrgApprovalRequest[];
+  accessRequests: AccessRequest[];
+  settings: PlatformSettings;
+  notifications: PlatformNotification[];
+  auditLogs: PlatformAuditLog[];
+  membersByOrg: Record<string, UserAccount[]>;
+}
+
 export interface PortfolioSnapshot {
   organization: Organization;
   units: Unit[];
@@ -375,6 +551,8 @@ export interface PortfolioSnapshot {
   financialHistory: FinancialHistoryEntry[];
   auditLogs: AuditLog[];
   generatedReports?: GeneratedReportRecord[];
+  accessRequests?: AccessRequest[];
+  notifications?: OrgNotification[];
 }
 
 export interface TrashedProjectDetails {

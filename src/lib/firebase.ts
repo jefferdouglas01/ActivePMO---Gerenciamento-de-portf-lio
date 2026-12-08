@@ -16,23 +16,6 @@ import {
 } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
-interface LocalAppletFirebaseConfig {
-  apiKey?: string;
-  authDomain?: string;
-  projectId?: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-  appId?: string;
-  firestoreDatabaseId?: string;
-}
-
-const localConfigModules = import.meta.glob<{ default?: LocalAppletFirebaseConfig }>(
-  '../../firebase-applet-config.json',
-  { eager: true },
-);
-const appletConfig: LocalAppletFirebaseConfig =
-  Object.values(localConfigModules)[0]?.default ?? {};
-
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -65,15 +48,13 @@ function readEnv(key: string): string {
 }
 
 export const firebaseConfig: FirebaseOptions & { firestoreDatabaseId?: string } = {
-  apiKey: readEnv('VITE_FIREBASE_API_KEY') || appletConfig.apiKey || '',
-  authDomain: readEnv('VITE_FIREBASE_AUTH_DOMAIN') || appletConfig.authDomain || '',
-  projectId: readEnv('VITE_FIREBASE_PROJECT_ID') || appletConfig.projectId || '',
-  storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET') || appletConfig.storageBucket || '',
-  messagingSenderId:
-    readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID') || appletConfig.messagingSenderId || '',
-  appId: readEnv('VITE_FIREBASE_APP_ID') || appletConfig.appId || '',
-  firestoreDatabaseId:
-    readEnv('VITE_FIREBASE_DATABASE_ID') || appletConfig.firestoreDatabaseId || '(default)',
+  apiKey: readEnv('VITE_FIREBASE_API_KEY'),
+  authDomain: readEnv('VITE_FIREBASE_AUTH_DOMAIN'),
+  projectId: readEnv('VITE_FIREBASE_PROJECT_ID'),
+  storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET'),
+  messagingSenderId: readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID'),
+  appId: readEnv('VITE_FIREBASE_APP_ID'),
+  firestoreDatabaseId: readEnv('VITE_FIREBASE_DATABASE_ID') || '(default)',
 };
 
 export function getFirebaseMissingEnvKeys(): string[] {
@@ -183,8 +164,14 @@ export function formatReadableFirebaseError(err: unknown, fallback = 'Erro no se
   }
 
   const code = (err as { code?: string })?.code || '';
-  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+  if (code === 'auth/invalid-email' || code === 'auth/missing-email') {
+    return 'Informe um endereço de e-mail válido.';
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
     return 'Credenciais inválidas. Verifique e-mail e senha.';
+  }
+  if (code === 'auth/user-not-found') {
+    return 'Nenhuma conta encontrada com este e-mail no Firebase Authentication.';
   }
   if (code === 'auth/email-already-in-use') {
     return 'Este e-mail já está cadastrado no Firebase Authentication.';
@@ -203,6 +190,12 @@ export function formatReadableFirebaseError(err: unknown, fallback = 'Erro no se
   }
   if (code === 'auth/unauthorized-domain') {
     return `Domínio atual (${window.location.hostname}) não autorizado no Firebase Authentication. Adicione este domínio em Authentication > Settings > Authorized domains no Console do Firebase.`;
+  }
+  if (code === 'auth/expired-action-code') {
+    return 'Este link de recuperação expirou. Solicite um novo link para redefinir sua senha.';
+  }
+  if (code === 'auth/invalid-action-code') {
+    return 'Este link de recuperação é inválido ou já foi utilizado. Solicite um novo link.';
   }
   if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
     return 'Provedor E-mail/Senha não habilitado no Firebase Authentication. Habilite em Authentication > Sign-in method no Console do Firebase ou utilize "Entrar com Google".';

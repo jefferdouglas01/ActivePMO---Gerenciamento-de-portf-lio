@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
 import { ClipboardCheck, AlertCircle, MessageSquare, FileDown, FileSpreadsheet, GitCompare, ArrowRightLeft } from 'lucide-react';
 import { exportPortfolioToExcel, exportPortfolioToPDF } from '../../lib/exports';
-import { formatDateBR, formatDateTimeBR, getAvailablePeriods, getStatusBadgeClass } from '../../lib/formatters';
+import {
+  formatDateBR,
+  formatDateTimeBR,
+  formatIsoWeekLabel,
+  getAvailablePeriods,
+  getCalendarDateInTimezone,
+  getCurrentIsoWeekKey,
+  getStatusBadgeClass,
+} from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
 import {
   archiveReportInFirestore,
@@ -39,14 +47,18 @@ export function WeeklyReportModule({
 
   const activeProjects = snapshot.projects.filter((p) => !p.archived);
   const periods = getAvailablePeriods(snapshot);
-  const [selectedPeriod, setSelectedPeriod] = useState(snapshot.organization.currentPeriod);
+  const [selectedPeriod, setSelectedPeriod] = useState(
+    filters.referencePeriod ||
+      snapshot.organization.currentPeriod ||
+      getCurrentIsoWeekKey(snapshot.organization.timezone),
+  );
   const [selectedProjectId, setSelectedProjectId] = useState(activeProjects[0]?.id ?? '');
   const [showConsolidated, setShowConsolidated] = useState(false);
 
   const selectedProject = activeProjects.find((p) => p.id === selectedProjectId) ?? activeProjects[0];
 
   const [form, setForm] = useState({
-    referenceDate: new Date().toISOString().slice(0, 10),
+    referenceDate: getCalendarDateInTimezone(new Date(), snapshot.organization.timezone).isoDate,
     status: (selectedProject?.status ?? 'No prazo') as ProjectStatus,
     physicalProgress: String(selectedProject?.physicalProgress ?? 0),
     financialProgress: String(selectedProject?.financialProgress ?? 0),
@@ -268,19 +280,18 @@ export function WeeklyReportModule({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="text"
+          <select
             value={selectedPeriod}
             onChange={(e) => setSelectedPeriod(e.target.value)}
-            list="periods-list"
-            className="w-28 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
-            title={tr('Período de referência', 'Reference period')}
-          />
-          <datalist id="periods-list">
-            {periods.map((per) => (
-              <option key={per} value={per} />
+            className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+            title={tr('Período de referência (ISO 8601)', 'Reference period (ISO 8601)')}
+          >
+            {(periods.includes(selectedPeriod) ? periods : [selectedPeriod, ...periods]).map((per) => (
+              <option key={per} value={per}>
+                {formatIsoWeekLabel(per, lang)}
+              </option>
             ))}
-          </datalist>
+          </select>
           <button
             type="button"
             onClick={() => setShowConsolidated((v) => !v)}

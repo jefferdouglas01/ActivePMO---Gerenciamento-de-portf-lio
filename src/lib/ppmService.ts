@@ -1,4 +1,5 @@
 import {
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   reload,
   sendEmailVerification,
@@ -7,6 +8,7 @@ import {
   signInWithPopup,
   signOut,
   updateProfile,
+  verifyPasswordResetCode,
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -30,6 +32,7 @@ import {
   calculateFinancialMetrics,
   CURRENCIES,
   resolveEffectiveActionStatus,
+  type AccessRequest,
   type ActionPlan,
   type ActionReprogramming,
   type AppEnvironment,
@@ -40,7 +43,16 @@ import {
   type ExecutiveSummary,
   type FinancialHistoryEntry,
   type GeneratedReportRecord,
+  type MemberStatus,
+  type OrgApprovalRequest,
   type Organization,
+  type OrganizationStatus,
+  type OrgNotification,
+  type PendingAccessResolution,
+  type PlatformAuditLog,
+  type PlatformConsoleSnapshot,
+  type PlatformNotification,
+  type PlatformSettings,
   type PortfolioSnapshot,
   type Program,
   type Project,
@@ -54,6 +66,10 @@ import {
   type WeeklyUpdate,
 } from '../types/ppm';
 import type { GeneratedReportArtifact } from './exports';
+import {
+  DEFAULT_TIMEZONE,
+  getCurrentIsoWeekKey,
+} from './formatters';
 import {
   auth,
   createSecondaryUserAuthAccount,
@@ -125,6 +141,8 @@ function parseWeeklyGovernanceItems(raw: string): string[] {
 }
 
 function mapOrganization(id: string, data: Record<string, unknown>): Organization {
+  const timezone = String(data.timezone || DEFAULT_TIMEZONE);
+  const status = (data.status ? String(data.status) : 'ACTIVE') as OrganizationStatus;
   return {
     id,
     code: String(data.code || ''),
@@ -132,30 +150,56 @@ function mapOrganization(id: string, data: Record<string, unknown>): Organizatio
     taxId: String(data.taxId || ''),
     segment: String(data.segment || ''),
     baseCurrency: String(data.baseCurrency || 'BRL'),
-    currentPeriod: String(data.currentPeriod || '2026-W49'),
+    currentPeriod: getCurrentIsoWeekKey(timezone),
+    timezone,
+    status,
+    env: (data.env === 'OFFICIAL' ? 'OFFICIAL' : data.env === 'TEST' ? 'TEST' : undefined),
+    ownerUid: data.ownerUid ? String(data.ownerUid) : undefined,
+    requestedByUid: data.requestedByUid ? String(data.requestedByUid) : undefined,
+    requestedByName: data.requestedByName ? String(data.requestedByName) : undefined,
+    requestedByEmail: data.requestedByEmail ? String(data.requestedByEmail) : undefined,
+    approvedByUid: data.approvedByUid ? String(data.approvedByUid) : undefined,
+    approvedByName: data.approvedByName ? String(data.approvedByName) : undefined,
+    approvedAt: data.approvedAt ? String(data.approvedAt) : null,
+    rejectedAt: data.rejectedAt ? String(data.rejectedAt) : null,
+    rejectionReason: data.rejectionReason ? String(data.rejectionReason) : null,
+    suspendedAt: data.suspendedAt ? String(data.suspendedAt) : null,
+    suspendedByUid: data.suspendedByUid ? String(data.suspendedByUid) : null,
+    suspensionReason: data.suspensionReason ? String(data.suspensionReason) : null,
     onboardingCompleted: Boolean(data.onboardingCompleted),
     clientCompanyName: String(data.clientCompanyName || ''),
     clientLogoDataUrl: String(data.clientLogoDataUrl || ''),
+    clientLogoPath: data.clientLogoPath ? String(data.clientLogoPath) : undefined,
     clientLogoUpdatedAt: data.clientLogoUpdatedAt ? String(data.clientLogoUpdatedAt) : null,
     managingCompanyName: String(data.managingCompanyName || ''),
     managingLogoDataUrl: String(data.managingLogoDataUrl || ''),
     managingLogoUpdatedAt: data.managingLogoUpdatedAt ? String(data.managingLogoUpdatedAt) : null,
     createdAt: toIsoString(data.createdAt, new Date().toISOString()),
+    updatedAt: toIsoString(data.updatedAt, ''),
   };
 }
 
 function mapMember(id: string, data: Record<string, unknown>): UserAccount {
+  const active = data.active !== false;
+  const status = (data.status ? String(data.status) : active ? 'ACTIVE' : 'SUSPENDED') as MemberStatus;
   return {
     id,
     organizationId: String(data.organizationId || ''),
     name: String(data.name || ''),
     email: String(data.email || ''),
     role: (String(data.role || 'VISUALIZADOR') as UserRole),
-    active: data.active !== false,
+    active: active && status === 'ACTIVE',
+    status,
     canExport: data.canExport !== false,
     unitIds: Array.isArray(data.unitIds) ? data.unitIds.map(String) : [],
     projectIds: Array.isArray(data.projectIds) ? data.projectIds.map(String) : [],
     lastAccess: data.lastAccess ? String(data.lastAccess) : null,
+    approvedByUid: data.approvedByUid ? String(data.approvedByUid) : undefined,
+    approvedByName: data.approvedByName ? String(data.approvedByName) : undefined,
+    approvedAt: data.approvedAt ? String(data.approvedAt) : null,
+    suspendedAt: data.suspendedAt ? String(data.suspendedAt) : null,
+    suspendedByUid: data.suspendedByUid ? String(data.suspendedByUid) : null,
+    suspensionReason: data.suspensionReason ? String(data.suspensionReason) : null,
     createdAt: toIsoString(data.createdAt, new Date().toISOString()),
   };
 }
@@ -163,6 +207,14 @@ function mapMember(id: string, data: Record<string, unknown>): UserAccount {
 function orgCodeDirKey(env: AppEnvironment, code: string): string {
   const clean = code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '_');
   return `${env}_${clean}`;
+}
+
+function normalizeTaxIdDigits(taxId: string): string {
+  return taxId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+function taxIdDirKey(env: AppEnvironment, taxId: string): string {
+  return `${env}_${normalizeTaxIdDigits(taxId)}`;
 }
 
 export async function recordAuditEntry(
@@ -210,16 +262,119 @@ export interface MembershipSummary {
   env: AppEnvironment;
   role: UserRole;
   active: boolean;
+  status?: MemberStatus;
 }
 
 export interface SessionResolution {
-  status: 'authenticated' | 'needs_verification' | 'needs_org' | 'unauthenticated';
+  status:
+    | 'authenticated'
+    | 'platform_only'
+    | 'pending_approval'
+    | 'rejected'
+    | 'suspended'
+    | 'needs_verification'
+    | 'needs_org'
+    | 'unauthenticated';
   env: AppEnvironment;
   firebaseUser: FirebaseUser | null;
   user: UserAccount | null;
   organization: Organization | null;
   orgOwnerUid: string | null;
   availableOrgs: MembershipSummary[];
+  isPlatformAdmin: boolean;
+  pendingResolution?: PendingAccessResolution;
+}
+
+const BOOTSTRAP_PLATFORM_ADMIN_EMAIL = 'jdsd38@gmail.com';
+
+export async function checkIsPlatformAdmin(firebaseUser: FirebaseUser | null): Promise<boolean> {
+  if (!firebaseUser || !firebaseUser.emailVerified) return false;
+  if ((firebaseUser.email || '').trim().toLowerCase() === BOOTSTRAP_PLATFORM_ADMIN_EMAIL) {
+    return true;
+  }
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
+    return adminSnap.exists();
+  } catch {
+    return false;
+  }
+}
+
+function mapOrgRequestRow(id: string, d: Record<string, unknown>): OrgApprovalRequest {
+  return {
+    id,
+    organizationId: String(d.organizationId || ''),
+    orgCode: String(d.orgCode || ''),
+    orgName: String(d.orgName || ''),
+    taxId: d.taxId ? String(d.taxId) : '',
+    segment: d.segment ? String(d.segment) : '',
+    baseCurrency: String(d.baseCurrency || 'BRL'),
+    timezone: String(d.timezone || DEFAULT_TIMEZONE),
+    env: (d.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment,
+    requesterUid: String(d.requesterUid || ''),
+    requesterName: String(d.requesterName || ''),
+    requesterEmail: String(d.requesterEmail || ''),
+    authMethod: d.authMethod ? String(d.authMethod) : '',
+    status: String(d.status || 'PENDING') as OrgApprovalRequest['status'],
+    designatedAdminUid: d.designatedAdminUid ? String(d.designatedAdminUid) : null,
+    designatedAdminRole: d.designatedAdminRole ? (String(d.designatedAdminRole) as UserRole) : null,
+    reviewedByUid: d.reviewedByUid ? String(d.reviewedByUid) : null,
+    reviewedByName: d.reviewedByName ? String(d.reviewedByName) : null,
+    reviewedAt: d.reviewedAt ? String(d.reviewedAt) : null,
+    decisionJustification: d.decisionJustification ? String(d.decisionJustification) : null,
+    createdAt: toIsoString(d.createdAt, new Date().toISOString()),
+    updatedAt: toIsoString(d.updatedAt, new Date().toISOString()),
+  };
+}
+
+function mapAccessRequestRow(id: string, d: Record<string, unknown>): AccessRequest {
+  return {
+    id,
+    organizationId: String(d.organizationId || ''),
+    orgCode: String(d.orgCode || ''),
+    orgName: String(d.orgName || ''),
+    env: (d.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment,
+    requestType: String(d.requestType || 'JOIN_EXISTING_ORG'),
+    requesterUid: String(d.requesterUid || ''),
+    requesterName: String(d.requesterName || ''),
+    requesterEmail: String(d.requesterEmail || ''),
+    authMethod: d.authMethod ? String(d.authMethod) : '',
+    requesterNote: d.requesterNote ? String(d.requesterNote) : '',
+    status: String(d.status || 'PENDING') as AccessRequest['status'],
+    assignedRole: d.assignedRole ? (String(d.assignedRole) as UserRole) : null,
+    canExport: d.canExport !== false,
+    unitIds: Array.isArray(d.unitIds) ? d.unitIds.map(String) : [],
+    projectIds: Array.isArray(d.projectIds) ? d.projectIds.map(String) : [],
+    reviewedByUid: d.reviewedByUid ? String(d.reviewedByUid) : null,
+    reviewedByName: d.reviewedByName ? String(d.reviewedByName) : null,
+    reviewedAt: d.reviewedAt ? String(d.reviewedAt) : null,
+    decisionJustification: d.decisionJustification ? String(d.decisionJustification) : null,
+    createdAt: toIsoString(d.createdAt, new Date().toISOString()),
+    updatedAt: toIsoString(d.updatedAt, new Date().toISOString()),
+  };
+}
+
+async function fetchUserRequests(uid: string): Promise<{
+  orgRequests: OrgApprovalRequest[];
+  accessRequests: AccessRequest[];
+}> {
+  let orgRequests: OrgApprovalRequest[] = [];
+  let accessRequests: AccessRequest[] = [];
+  try {
+    const [oSnap, aSnap] = await Promise.all([
+      getDocs(query(collection(db, 'orgRequests'), where('requesterUid', '==', uid), limit(20))),
+      getDocs(query(collection(db, 'accessRequests'), where('requesterUid', '==', uid), limit(20))),
+    ]);
+    orgRequests = oSnap.docs
+      .map((d) => mapOrgRequestRow(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    accessRequests = aSnap.docs
+      .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (err) {
+    console.warn('[ActivePMO Request Lookup Notice]', err);
+  }
+  return { orgRequests, accessRequests };
 }
 
 async function claimPendingInvitesForUser(firebaseUser: FirebaseUser): Promise<void> {
@@ -299,6 +454,7 @@ export async function resolveUserSession(
       organization: null,
       orgOwnerUid: null,
       availableOrgs: [],
+      isPlatformAdmin: false,
     };
   }
 
@@ -311,31 +467,36 @@ export async function resolveUserSession(
       organization: null,
       orgOwnerUid: null,
       availableOrgs: [],
+      isPlatformAdmin: false,
     };
   }
 
+  const isPlatformAdmin = await checkIsPlatformAdmin(firebaseUser);
   await claimPendingInvitesForUser(firebaseUser);
 
   const membershipsPath = `userMemberships/${firebaseUser.uid}/orgs`;
-  let memberships: MembershipSummary[] = [];
+  let allMemberships: MembershipSummary[] = [];
   try {
     const mSnap = await getDocs(query(collection(db, membershipsPath), limit(25)));
-    memberships = mSnap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          organizationId: String(data.organizationId || d.id),
-          orgCode: String(data.orgCode || ''),
-          orgName: String(data.orgName || ''),
-          env: (data.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment,
-          role: (String(data.role || 'VISUALIZADOR') as UserRole),
-          active: data.active !== false,
-        };
-      })
-      .filter((m) => m.active);
+    allMemberships = mSnap.docs.map((d) => {
+      const data = d.data();
+      const active = data.active !== false;
+      const status = (data.status ? String(data.status) : active ? 'ACTIVE' : 'SUSPENDED') as MemberStatus;
+      return {
+        organizationId: String(data.organizationId || d.id),
+        orgCode: String(data.orgCode || ''),
+        orgName: String(data.orgName || ''),
+        env: (data.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment,
+        role: (String(data.role || 'VISUALIZADOR') as UserRole),
+        active: active && status === 'ACTIVE',
+        status,
+      };
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, membershipsPath);
   }
+
+  const activeMemberships = allMemberships.filter((m) => m.active);
 
   let profileActiveOrgId = '';
   try {
@@ -348,17 +509,102 @@ export async function resolveUserSession(
   }
 
   const cleanHint = (orgCodeHint || '').trim().toUpperCase();
-  let chosen =
+  const chosen =
     (cleanHint
-      ? memberships.find((m) => m.orgCode.toUpperCase() === cleanHint && m.env === preferredEnv) ??
-        memberships.find((m) => m.orgCode.toUpperCase() === cleanHint)
+      ? activeMemberships.find((m) => m.orgCode.toUpperCase() === cleanHint && m.env === preferredEnv) ??
+        activeMemberships.find((m) => m.orgCode.toUpperCase() === cleanHint)
       : undefined) ||
-    memberships.find((m) => m.organizationId === profileActiveOrgId && m.env === preferredEnv) ||
-    memberships.find((m) => m.env === preferredEnv) ||
-    memberships.find((m) => m.organizationId === profileActiveOrgId) ||
-    memberships[0];
+    activeMemberships.find((m) => m.organizationId === profileActiveOrgId && m.env === preferredEnv) ||
+    activeMemberships.find((m) => m.env === preferredEnv) ||
+    activeMemberships.find((m) => m.organizationId === profileActiveOrgId) ||
+    activeMemberships[0];
 
   if (!chosen) {
+    if (isPlatformAdmin) {
+      return {
+        status: 'platform_only',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: [],
+        isPlatformAdmin: true,
+      };
+    }
+
+    const { orgRequests, accessRequests } = await fetchUserRequests(firebaseUser.uid);
+    const pendingOrgReq = orgRequests.find((r) => r.status === 'PENDING');
+    const pendingAccReq = accessRequests.find((r) => r.status === 'PENDING');
+    if (pendingOrgReq || pendingAccReq) {
+      return {
+        status: 'pending_approval',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: [],
+        isPlatformAdmin: false,
+        pendingResolution: {
+          status: 'PENDING',
+          orgName: pendingOrgReq?.orgName || pendingAccReq?.orgName,
+          orgCode: pendingOrgReq?.orgCode || pendingAccReq?.orgCode,
+          orgRequests,
+          accessRequests,
+        },
+      };
+    }
+
+    const suspendedMembership = allMemberships.find((m) => !m.active || m.status === 'SUSPENDED');
+    if (suspendedMembership) {
+      return {
+        status: 'suspended',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: [],
+        isPlatformAdmin: false,
+        pendingResolution: {
+          status: 'SUSPENDED',
+          orgName: suspendedMembership.orgName,
+          orgCode: suspendedMembership.orgCode,
+          memberStatus: 'SUSPENDED',
+          reason: 'Seu usuário está com acesso suspenso nesta organização. Contate o administrador da organização ou da plataforma.',
+          orgRequests,
+          accessRequests,
+        },
+      };
+    }
+
+    const rejectedOrgReq = orgRequests.find((r) => r.status === 'REJECTED');
+    const rejectedAccReq = accessRequests.find((r) => r.status === 'REJECTED');
+    if (rejectedOrgReq || rejectedAccReq) {
+      return {
+        status: 'rejected',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: [],
+        isPlatformAdmin: false,
+        pendingResolution: {
+          status: 'REJECTED',
+          orgName: rejectedOrgReq?.orgName || rejectedAccReq?.orgName,
+          orgCode: rejectedOrgReq?.orgCode || rejectedAccReq?.orgCode,
+          reason:
+            rejectedOrgReq?.decisionJustification ||
+            rejectedAccReq?.decisionJustification ||
+            'Sua solicitação não foi aprovada.',
+          orgRequests,
+          accessRequests,
+        },
+      };
+    }
+
     return {
       status: 'needs_org',
       env: preferredEnv,
@@ -367,6 +613,7 @@ export async function resolveUserSession(
       organization: null,
       orgOwnerUid: null,
       availableOrgs: [],
+      isPlatformAdmin: false,
     };
   }
 
@@ -378,10 +625,71 @@ export async function resolveUserSession(
   try {
     [orgSnap, memberSnap] = await Promise.all([getDoc(orgRef), getDoc(memberRef)]);
   } catch (err) {
+    // If org became SUSPENDED/PENDING and member cannot read org doc (unless owner/platform admin), check orgDirectory status
+    try {
+      const dirSnap = await getDoc(doc(db, 'orgDirectory', orgCodeDirKey(chosen.env, chosen.orgCode)));
+      if (dirSnap.exists()) {
+        const dirData = dirSnap.data();
+        const dirStatus = String(dirData.status || 'ACTIVE') as OrganizationStatus;
+        if (dirStatus === 'SUSPENDED' || dirStatus === 'REJECTED' || dirStatus === 'PENDING') {
+          const { orgRequests, accessRequests } = await fetchUserRequests(firebaseUser.uid);
+          if (isPlatformAdmin) {
+            return {
+              status: 'platform_only',
+              env: preferredEnv,
+              firebaseUser,
+              user: null,
+              organization: null,
+              orgOwnerUid: null,
+              availableOrgs: activeMemberships,
+              isPlatformAdmin: true,
+            };
+          }
+          return {
+            status:
+              dirStatus === 'SUSPENDED'
+                ? 'suspended'
+                : dirStatus === 'REJECTED'
+                  ? 'rejected'
+                  : 'pending_approval',
+            env: chosen.env,
+            firebaseUser,
+            user: null,
+            organization: null,
+            orgOwnerUid: null,
+            availableOrgs: [],
+            isPlatformAdmin: false,
+            pendingResolution: {
+              status: dirStatus,
+              orgName: chosen.orgName,
+              orgCode: chosen.orgCode,
+              orgStatus: dirStatus,
+              reason: dirData.statusReason ? String(dirData.statusReason) : undefined,
+              orgRequests,
+              accessRequests,
+            },
+          };
+        }
+      }
+    } catch {
+      // fall through to standard handler
+    }
     handleFirestoreError(err, OperationType.GET, `organizations/${chosen.organizationId}`);
   }
 
   if (!orgSnap.exists() || !memberSnap.exists()) {
+    if (isPlatformAdmin) {
+      return {
+        status: 'platform_only',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: activeMemberships,
+        isPlatformAdmin: true,
+      };
+    }
     return {
       status: 'needs_org',
       env: preferredEnv,
@@ -389,15 +697,88 @@ export async function resolveUserSession(
       user: null,
       organization: null,
       orgOwnerUid: null,
-      availableOrgs: memberships,
+      availableOrgs: activeMemberships,
+      isPlatformAdmin: false,
     };
   }
 
   const orgData = orgSnap.data();
   const org = mapOrganization(orgSnap.id, orgData);
   const member = mapMember(memberSnap.id, memberSnap.data());
-  if (!member.active) {
-    throw new Error('Usuário inativo nesta organização. Contate o administrador do PMO.');
+
+  if (org.status && org.status !== 'ACTIVE') {
+    if (isPlatformAdmin) {
+      return {
+        status: 'platform_only',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: activeMemberships,
+        isPlatformAdmin: true,
+      };
+    }
+    const { orgRequests, accessRequests } = await fetchUserRequests(firebaseUser.uid);
+    return {
+      status:
+        org.status === 'SUSPENDED'
+          ? 'suspended'
+          : org.status === 'REJECTED'
+            ? 'rejected'
+            : 'pending_approval',
+      env: chosen.env,
+      firebaseUser,
+      user: null,
+      organization: null,
+      orgOwnerUid: String(orgData.ownerUid || ''),
+      availableOrgs: [],
+      isPlatformAdmin: false,
+      pendingResolution: {
+        status: org.status,
+        orgName: org.name,
+        orgCode: org.code,
+        orgStatus: org.status,
+        reason: org.suspensionReason || org.rejectionReason || undefined,
+        orgRequests,
+        accessRequests,
+      },
+    };
+  }
+
+  if (!member.active || member.status === 'SUSPENDED' || member.status === 'REJECTED') {
+    if (isPlatformAdmin) {
+      return {
+        status: 'platform_only',
+        env: preferredEnv,
+        firebaseUser,
+        user: null,
+        organization: null,
+        orgOwnerUid: null,
+        availableOrgs: activeMemberships,
+        isPlatformAdmin: true,
+      };
+    }
+    const { orgRequests, accessRequests } = await fetchUserRequests(firebaseUser.uid);
+    return {
+      status: member.status === 'REJECTED' ? 'rejected' : 'suspended',
+      env: chosen.env,
+      firebaseUser,
+      user: null,
+      organization: null,
+      orgOwnerUid: String(orgData.ownerUid || ''),
+      availableOrgs: [],
+      isPlatformAdmin: false,
+      pendingResolution: {
+        status: member.status === 'REJECTED' ? 'REJECTED' : 'SUSPENDED',
+        orgName: org.name,
+        orgCode: org.code,
+        memberStatus: member.status,
+        reason: member.suspensionReason || 'Seu acesso nesta organização foi suspenso pelo administrador.',
+        orgRequests,
+        accessRequests,
+      },
+    };
   }
 
   // Atualiza último acesso e ponteiro de sessão
@@ -428,7 +809,8 @@ export async function resolveUserSession(
     user: { ...member, lastAccess: nowIso },
     organization: org,
     orgOwnerUid: String(orgData.ownerUid || ''),
-    availableOrgs: memberships,
+    availableOrgs: activeMemberships,
+    isPlatformAdmin,
   };
 }
 
@@ -463,6 +845,14 @@ export async function sendFirebasePasswordReset(email: string): Promise<void> {
   await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
 
+export async function verifyFirebasePasswordResetCode(oobCode: string): Promise<string> {
+  return verifyPasswordResetCode(auth, oobCode);
+}
+
+export async function confirmFirebasePasswordReset(oobCode: string, newPassword: string): Promise<void> {
+  await confirmPasswordReset(auth, oobCode, newPassword);
+}
+
 export async function resendVerificationEmail(): Promise<void> {
   if (!auth.currentUser) throw new Error('Nenhum usuário autenticado.');
   await sendEmailVerification(auth.currentUser);
@@ -484,12 +874,19 @@ export async function registerOrganizationInFirebase(params: {
   taxId?: string;
   segment?: string;
   baseCurrency?: string;
+  timezone?: string;
   adminName: string;
   adminEmail: string;
   password?: string;
+  authMethod?: 'email' | 'google';
   env: AppEnvironment;
   existingUser?: FirebaseUser | null;
-}): Promise<{ user: FirebaseUser; organizationId: string; needsVerification: boolean }> {
+}): Promise<{
+  user: FirebaseUser;
+  organizationId: string;
+  needsVerification: boolean;
+  pendingApproval: boolean;
+}> {
   const cleanCode = params.orgCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
   if (cleanCode.length < 2) {
     throw new Error('Código da organização inválido (mínimo 2 caracteres alfanuméricos).');
@@ -498,6 +895,8 @@ export async function registerOrganizationInFirebase(params: {
   if (cleanOrgName.length < 2) {
     throw new Error('Informe o nome da organização.');
   }
+  const cleanTaxId = (params.taxId || '').trim();
+  const cleanTaxDigits = normalizeTaxIdDigits(cleanTaxId);
 
   let firebaseUser = params.existingUser ?? auth.currentUser;
   if (!firebaseUser) {
@@ -519,7 +918,21 @@ export async function registerOrganizationInFirebase(params: {
       user: firebaseUser,
       organizationId: '',
       needsVerification: true,
+      pendingApproval: false,
     };
+  }
+
+  // Verifica política global da plataforma (quando configurada)
+  try {
+    const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
+    if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicOrgRegistration === false) {
+      const isPlat = await checkIsPlatformAdmin(firebaseUser);
+      if (!isPlat) {
+        throw new Error('O cadastro público de novas organizações está temporariamente desabilitado pelo Administrador da Plataforma.');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('desabilitado')) throw err;
   }
 
   const dirKey = orgCodeDirKey(params.env, cleanCode);
@@ -528,21 +941,184 @@ export async function registerOrganizationInFirebase(params: {
     throw new Error(`Já existe uma organização com o código "${cleanCode}" no ambiente ${params.env}.`);
   }
 
+  if (cleanTaxDigits.length >= 4) {
+    const taxKey = taxIdDirKey(params.env, cleanTaxId);
+    const existingTax = await getDoc(doc(db, 'taxIdDirectory', taxKey));
+    if (existingTax.exists()) {
+      throw new Error(`O CNPJ/Identificação fiscal informado já está cadastrado no ambiente ${params.env}.`);
+    }
+  }
+
   const orgId = makeId('org');
   const nowIso = new Date().toISOString();
   const baseCurrency = (params.baseCurrency || 'BRL').toUpperCase();
-  const adminName = params.adminName.trim() || firebaseUser.displayName || 'Administrador PMO';
-  const adminEmail = (firebaseUser.email || params.adminEmail).trim().toLowerCase();
+  const timezone = params.timezone || DEFAULT_TIMEZONE;
+  const currentPeriod = getCurrentIsoWeekKey(timezone);
+  const requesterName = params.adminName.trim() || firebaseUser.displayName || 'Solicitante';
+  const requesterEmail = (firebaseUser.email || params.adminEmail).trim().toLowerCase();
+  const authMethod = params.authMethod || (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
 
+  if (params.env === 'OFFICIAL') {
+    const orgReqId = makeId('oreq');
+    const accReqId = makeId('areq');
+    const pNotifId = makeId('pnf');
+    const pAudId = makeId('paud');
+
+    try {
+      await setDoc(doc(db, 'organizations', orgId), {
+        id: orgId,
+        code: cleanCode,
+        name: cleanOrgName,
+        taxId: cleanTaxId,
+        segment: (params.segment || '').trim(),
+        baseCurrency,
+        currentPeriod,
+        timezone,
+        status: 'PENDING',
+        requestedByUid: firebaseUser.uid,
+        requestedByName: requesterName,
+        requestedByEmail: requesterEmail,
+        onboardingCompleted: false,
+        env: params.env,
+        ownerUid: firebaseUser.uid,
+        clientCompanyName: cleanOrgName,
+        clientLogoDataUrl: '',
+        clientLogoUpdatedAt: null,
+        managingCompanyName: '',
+        managingLogoDataUrl: '',
+        managingLogoUpdatedAt: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, 'orgDirectory', dirKey), {
+        organizationId: orgId,
+        code: cleanCode,
+        name: cleanOrgName,
+        env: params.env,
+        ownerUid: firebaseUser.uid,
+        status: 'PENDING',
+        statusReason: 'Aguardando aprovação do Administrador da Plataforma.',
+        taxId: cleanTaxDigits || '',
+        createdAt: serverTimestamp(),
+      });
+
+      if (cleanTaxDigits.length >= 4) {
+        await setDoc(doc(db, 'taxIdDirectory', taxIdDirKey(params.env, cleanTaxId)), {
+          organizationId: orgId,
+          code: cleanCode,
+          name: cleanOrgName,
+          taxId: cleanTaxDigits,
+          env: params.env,
+          ownerUid: firebaseUser.uid,
+          status: 'PENDING',
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await setDoc(doc(db, 'orgRequests', orgReqId), {
+        id: orgReqId,
+        organizationId: orgId,
+        orgCode: cleanCode,
+        orgName: cleanOrgName,
+        taxId: cleanTaxId,
+        segment: (params.segment || '').trim(),
+        baseCurrency,
+        timezone,
+        env: params.env,
+        requesterUid: firebaseUser.uid,
+        requesterName,
+        requesterEmail,
+        authMethod,
+        status: 'PENDING',
+        designatedAdminUid: null,
+        designatedAdminRole: null,
+        reviewedByUid: null,
+        reviewedByName: null,
+        reviewedAt: null,
+        decisionJustification: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, 'accessRequests', accReqId), {
+        id: accReqId,
+        organizationId: orgId,
+        orgCode: cleanCode,
+        orgName: cleanOrgName,
+        env: params.env,
+        requestType: 'NEW_ORG_FIRST_ACCESS',
+        requesterUid: firebaseUser.uid,
+        requesterName,
+        requesterEmail,
+        authMethod,
+        requesterNote: `Solicitação inicial vinculada ao cadastro da organização ${cleanOrgName} (${cleanCode}).`,
+        status: 'PENDING',
+        assignedRole: null,
+        canExport: true,
+        unitIds: [],
+        projectIds: [],
+        reviewedByUid: null,
+        reviewedByName: null,
+        reviewedAt: null,
+        decisionJustification: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, 'platformNotifications', pNotifId), {
+        id: pNotifId,
+        type: 'NEW_ORG_REQUEST',
+        title: `Nova organização pendente: ${cleanOrgName}`,
+        message: `${requesterName} (${requesterEmail}) solicitou a criação da organização ${cleanOrgName} (${cleanCode}).`,
+        organizationId: orgId,
+        orgName: cleanOrgName,
+        relatedId: orgReqId,
+        actorName: requesterName,
+        read: false,
+        readAt: null,
+        readByUid: null,
+        createdAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+        id: pAudId,
+        actorUid: firebaseUser.uid,
+        actorName: requesterName,
+        actorRole: 'SOLICITANTE',
+        organizationId: orgId,
+        orgName: cleanOrgName,
+        actionType: 'ORG_REGISTRATION_REQUESTED',
+        entityType: 'OrgRequest',
+        entityId: orgReqId,
+        entityLabel: `${cleanCode} · ${cleanOrgName}`,
+        details: `Solicitação de criação da organização ${cleanOrgName} (${cleanCode}) enviada para aprovação da plataforma.`,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `orgRequests/${orgReqId}`);
+    }
+
+    return {
+      user: firebaseUser,
+      organizationId: orgId,
+      needsVerification: false,
+      pendingApproval: true,
+    };
+  }
+
+  // Ambiente TEST: criação direta em modo Sandbox
   try {
     await setDoc(doc(db, 'organizations', orgId), {
       id: orgId,
       code: cleanCode,
       name: cleanOrgName,
-      taxId: (params.taxId || '').trim(),
+      taxId: cleanTaxId,
       segment: (params.segment || '').trim(),
       baseCurrency,
-      currentPeriod: '2026-W49',
+      currentPeriod,
+      timezone,
+      status: 'ACTIVE',
       onboardingCompleted: false,
       env: params.env,
       ownerUid: firebaseUser.uid,
@@ -562,6 +1138,8 @@ export async function registerOrganizationInFirebase(params: {
       name: cleanOrgName,
       env: params.env,
       ownerUid: firebaseUser.uid,
+      status: 'ACTIVE',
+      taxId: cleanTaxDigits || '',
       createdAt: serverTimestamp(),
     });
 
@@ -569,10 +1147,11 @@ export async function registerOrganizationInFirebase(params: {
       id: firebaseUser.uid,
       organizationId: orgId,
       uid: firebaseUser.uid,
-      name: adminName,
-      email: adminEmail,
+      name: requesterName,
+      email: requesterEmail,
       role: 'ADMINISTRATIVO',
       active: true,
+      status: 'ACTIVE',
       canExport: true,
       unitIds: [],
       projectIds: [],
@@ -585,9 +1164,10 @@ export async function registerOrganizationInFirebase(params: {
       id: firebaseUser.uid,
       organizationId: orgId,
       uid: firebaseUser.uid,
-      name: adminName,
+      name: requesterName,
       role: 'ADMINISTRATIVO',
       active: true,
+      status: 'ACTIVE',
       unitIds: [],
       projectIds: [],
       createdAt: serverTimestamp(),
@@ -601,6 +1181,7 @@ export async function registerOrganizationInFirebase(params: {
       env: params.env,
       role: 'ADMINISTRATIVO',
       active: true,
+      status: 'ACTIVE',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -612,7 +1193,6 @@ export async function registerOrganizationInFirebase(params: {
       updatedAt: serverTimestamp(),
     });
 
-    // Moedas padrão (moeda base = 1)
     const defaultRates: Record<string, number> = { BRL: 1, USD: 5.7, EUR: 6.1, GBP: 7.2 };
     for (const curr of CURRENCIES) {
       await setDoc(doc(db, `organizations/${orgId}/exchangeRates`, curr), {
@@ -627,7 +1207,7 @@ export async function registerOrganizationInFirebase(params: {
 
     await recordAuditEntry(orgId, {
       userId: firebaseUser.uid,
-      userName: adminName,
+      userName: requesterName,
       userRole: 'ADMINISTRATIVO',
       actionType: 'ORG_CREATED',
       entityType: 'Organization',
@@ -639,7 +1219,180 @@ export async function registerOrganizationInFirebase(params: {
     handleFirestoreError(err, OperationType.WRITE, `organizations/${orgId}`);
   }
 
-  return { user: firebaseUser, organizationId: orgId, needsVerification: false };
+  return { user: firebaseUser, organizationId: orgId, needsVerification: false, pendingApproval: false };
+}
+
+export async function submitAccessRequestToExistingOrgInFirestore(params: {
+  orgCode: string;
+  requesterName: string;
+  requesterEmail: string;
+  password?: string;
+  requesterNote?: string;
+  authMethod?: 'email' | 'google';
+  env: AppEnvironment;
+  existingUser?: FirebaseUser | null;
+}): Promise<{
+  user: FirebaseUser;
+  organizationId: string;
+  needsVerification: boolean;
+  pendingApproval: boolean;
+}> {
+  const cleanCode = params.orgCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (cleanCode.length < 2) {
+    throw new Error('Informe um código de organização válido.');
+  }
+
+  let firebaseUser = params.existingUser ?? auth.currentUser;
+  if (!firebaseUser) {
+    if (!params.password || params.password.length < 6) {
+      throw new Error('Senha deve possuir no mínimo 6 caracteres.');
+    }
+    const cred = await createUserWithEmailAndPassword(
+      auth,
+      params.requesterEmail.trim().toLowerCase(),
+      params.password,
+    );
+    await updateProfile(cred.user, { displayName: params.requesterName.trim() });
+    firebaseUser = cred.user;
+  }
+
+  if (!firebaseUser.emailVerified) {
+    await sendEmailVerification(firebaseUser);
+    return {
+      user: firebaseUser,
+      organizationId: '',
+      needsVerification: true,
+      pendingApproval: false,
+    };
+  }
+
+  try {
+    const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
+    if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicAccessRequests === false) {
+      throw new Error('As solicitações públicas de acesso estão desabilitadas pelo Administrador da Plataforma.');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('desabilitadas')) throw err;
+  }
+
+  let dirSnap = await getDoc(doc(db, 'orgDirectory', orgCodeDirKey('OFFICIAL', cleanCode)));
+  if (!dirSnap.exists() && params.env === 'TEST') {
+    dirSnap = await getDoc(doc(db, 'orgDirectory', orgCodeDirKey('TEST', cleanCode)));
+  }
+  if (!dirSnap.exists()) {
+    throw new Error(`Nenhuma organização encontrada com o código "${cleanCode}". Verifique com o administrador da organização.`);
+  }
+
+  const dirData = dirSnap.data();
+  const targetOrgId = String(dirData.organizationId || '');
+  const targetOrgName = String(dirData.name || cleanCode);
+  const targetEnv = (dirData.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment;
+  const targetStatus = String(dirData.status || 'ACTIVE');
+
+  if (targetStatus === 'REJECTED') {
+    throw new Error(`A organização "${targetOrgName}" encontra-se rejeitada e não aceita novas solicitações.`);
+  }
+
+  // Evita duplicidade de solicitação pendente para o mesmo usuário/organização
+  const existingReqs = await getDocs(
+    query(collection(db, 'accessRequests'), where('requesterUid', '==', firebaseUser.uid), limit(25)),
+  );
+  const alreadyPending = existingReqs.docs.some((d) => {
+    const x = d.data();
+    return x.organizationId === targetOrgId && x.status === 'PENDING';
+  });
+  if (alreadyPending) {
+    throw new Error(`Você já possui uma solicitação de acesso pendente para "${targetOrgName}".`);
+  }
+
+  const reqId = makeId('areq');
+  const notifId = makeId('nf');
+  const pNotifId = makeId('pnf');
+  const pAudId = makeId('paud');
+  const requesterName = params.requesterName.trim() || firebaseUser.displayName || 'Solicitante';
+  const requesterEmail = (firebaseUser.email || params.requesterEmail).trim().toLowerCase();
+  const authMethod = params.authMethod || (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
+
+  try {
+    await setDoc(doc(db, 'accessRequests', reqId), {
+      id: reqId,
+      organizationId: targetOrgId,
+      orgCode: cleanCode,
+      orgName: targetOrgName,
+      env: targetEnv,
+      requestType: 'JOIN_EXISTING_ORG',
+      requesterUid: firebaseUser.uid,
+      requesterName,
+      requesterEmail,
+      authMethod,
+      requesterNote: (params.requesterNote || '').trim(),
+      status: 'PENDING',
+      assignedRole: null,
+      canExport: true,
+      unitIds: [],
+      projectIds: [],
+      reviewedByUid: null,
+      reviewedByName: null,
+      reviewedAt: null,
+      decisionJustification: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, `organizations/${targetOrgId}/notifications`, notifId), {
+      id: notifId,
+      organizationId: targetOrgId,
+      targetUid: null,
+      targetRole: 'ADMINISTRATIVO',
+      type: 'ACCESS_REQUEST_CREATED',
+      title: `Nova solicitação de acesso: ${requesterName}`,
+      message: `${requesterName} (${requesterEmail}) solicitou acesso à organização ${targetOrgName}.`,
+      relatedId: reqId,
+      actorName: requesterName,
+      read: false,
+      readAt: null,
+      createdAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, 'platformNotifications', pNotifId), {
+      id: pNotifId,
+      type: 'ACCESS_REQUEST_CREATED',
+      title: `Solicitação de acesso (${cleanCode}): ${requesterName}`,
+      message: `${requesterName} (${requesterEmail}) solicitou ingresso em ${targetOrgName}.`,
+      organizationId: targetOrgId,
+      orgName: targetOrgName,
+      relatedId: reqId,
+      actorName: requesterName,
+      read: false,
+      readAt: null,
+      readByUid: null,
+      createdAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: firebaseUser.uid,
+      actorName: requesterName,
+      actorRole: 'SOLICITANTE',
+      organizationId: targetOrgId,
+      orgName: targetOrgName,
+      actionType: 'ACCESS_REQUEST_CREATED',
+      entityType: 'AccessRequest',
+      entityId: reqId,
+      entityLabel: `${requesterName} → ${cleanCode}`,
+      details: `Solicitação de ingresso na organização ${targetOrgName} registrada.`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `accessRequests/${reqId}`);
+  }
+
+  return {
+    user: firebaseUser,
+    organizationId: targetOrgId,
+    needsVerification: false,
+    pendingApproval: true,
+  };
 }
 
 /**
@@ -676,7 +1429,7 @@ export async function ensureSandboxWorkspaceInFirestore(
   const today = isoNow.slice(0, 10);
   const daysAgo = (n: number) => new Date(now.getTime() - n * 86400000).toISOString().slice(0, 10);
   const daysAhead = (n: number) => new Date(now.getTime() + n * 86400000).toISOString().slice(0, 10);
-  const currentPeriod = '2026-W49';
+  const currentPeriod = getCurrentIsoWeekKey(DEFAULT_TIMEZONE);
 
   try {
     await setDoc(doc(db, 'organizations', orgId), {
@@ -1040,9 +1793,57 @@ export async function loadPortfolioSnapshotFromFirestore(
     safeGetCollection('decisions', 200),
     safeGetCollection('financials', 200),
     safeGetCollection('financialHistory', 300),
-    safeGetCollection('auditLogs', 250),
+    currentUserRole === 'VISUALIZADOR' ? Promise.resolve([]) : safeGetCollection('auditLogs', 250),
     safeGetCollection('generatedReports', 100),
   ]);
+
+  let accessRequests: AccessRequest[] = [];
+  if (currentUserRole === 'ADMINISTRATIVO') {
+    try {
+      const reqSnap = await getDocs(
+        query(collection(db, 'accessRequests'), where('organizationId', '==', orgId), limit(150)),
+      );
+      accessRequests = reqSnap.docs
+        .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    } catch (err) {
+      console.warn('[ActivePMO AccessRequests Load Notice]', err);
+    }
+  }
+
+  let notifications: OrgNotification[] = [];
+  try {
+    const notifQuery =
+      currentUserRole === 'ADMINISTRATIVO'
+        ? query(collection(db, `organizations/${orgId}/notifications`), limit(80))
+        : query(
+            collection(db, `organizations/${orgId}/notifications`),
+            where('targetUid', '==', currentUid),
+            limit(60),
+          );
+    const notifSnap = await getDocs(notifQuery);
+    notifications = notifSnap.docs
+      .map((d) => {
+        const n = d.data();
+        return {
+          id: d.id,
+          organizationId: orgId,
+          targetUid: n.targetUid ? String(n.targetUid) : null,
+          targetRole: n.targetRole ? (String(n.targetRole) as UserRole) : null,
+          type: String(n.type || ''),
+          title: String(n.title || ''),
+          message: String(n.message || ''),
+          relatedId: n.relatedId ? String(n.relatedId) : undefined,
+          actorName: n.actorName ? String(n.actorName) : undefined,
+          read: Boolean(n.read),
+          readAt: n.readAt ? String(n.readAt) : null,
+          createdAt: toIsoString(n.createdAt, new Date().toISOString()),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (err) {
+    console.warn('[ActivePMO Notifications Load Notice]', err);
+  }
 
   // Apenas ADMINISTRATIVO lista a coleção privada `members` com PII (emails); outros perfis usam `directory` + próprio doc
   let users: UserAccount[] = [];
@@ -1066,6 +1867,7 @@ export async function loadPortfolioSnapshotFromFirestore(
       email: String(r.id) === currentUid ? selfEmail : '',
       role: String(r.role || 'VISUALIZADOR') as UserRole,
       active: r.active !== false,
+      status: (r.status ? String(r.status) : r.active !== false ? 'ACTIVE' : 'SUSPENDED') as MemberStatus,
       canExport: true,
       unitIds: Array.isArray(r.unitIds) ? r.unitIds.map(String) : [],
       projectIds: Array.isArray(r.projectIds) ? r.projectIds.map(String) : [],
@@ -1115,6 +1917,8 @@ export async function loadPortfolioSnapshotFromFirestore(
       sponsor: String(p.sponsor || ''),
       startDate: String(p.startDate || ''),
       expectedEndDate: String(p.expectedEndDate || ''),
+      baselineStartDate: p.baselineStartDate ? String(p.baselineStartDate) : '',
+      baselineEndDate: p.baselineEndDate ? String(p.baselineEndDate) : '',
       approvedBudget: Number(p.approvedBudget ?? 0),
       currency: String(p.currency || organization.baseCurrency),
       priority: (String(p.priority || 'Média') as Project['priority']),
@@ -1394,6 +2198,8 @@ export async function loadPortfolioSnapshotFromFirestore(
         generatedAt: String(g.generatedAt || ''),
       }))
       .sort((a, b) => b.generatedAt.localeCompare(a.generatedAt)),
+    accessRequests,
+    notifications,
   };
 }
 
@@ -1408,6 +2214,7 @@ export async function updateOrganizationSettings(
     segment: string;
     baseCurrency: string;
     currentPeriod: string;
+    timezone: string;
     onboardingCompleted: boolean;
   }>,
   actor: UserAccount,
@@ -1419,6 +2226,7 @@ export async function updateOrganizationSettings(
   if (patch.segment !== undefined) cleanPatch.segment = patch.segment.trim();
   if (patch.baseCurrency !== undefined) cleanPatch.baseCurrency = patch.baseCurrency.toUpperCase();
   if (patch.currentPeriod !== undefined) cleanPatch.currentPeriod = patch.currentPeriod.trim();
+  if (patch.timezone !== undefined) cleanPatch.timezone = patch.timezone.trim() || DEFAULT_TIMEZONE;
   if (patch.onboardingCompleted !== undefined) cleanPatch.onboardingCompleted = Boolean(patch.onboardingCompleted);
 
   try {
@@ -1747,23 +2555,51 @@ export async function updateOrgUserInFirestore(
     canExport: boolean;
     unitIds: string[];
     projectIds: string[];
+    suspensionReason?: string;
+    isPlatformAdminOverride?: boolean;
   },
   actor: UserAccount,
 ): Promise<void> {
+  // Proteção obrigatória contra remoção/rebaixamento/suspensão do último administrador ativo
+  const demotingLastAdmin =
+    targetUser.role === 'ADMINISTRATIVO' && (payload.role !== 'ADMINISTRATIVO' || !payload.active);
+  if (demotingLastAdmin && !payload.isPlatformAdminOverride) {
+    const membersSnap = await getDocs(query(collection(db, `organizations/${orgId}/members`), limit(200)));
+    const otherActiveAdmins = membersSnap.docs.filter((d) => {
+      if (d.id === targetUser.id) return false;
+      const m = d.data();
+      const status = m.status ? String(m.status) : m.active !== false ? 'ACTIVE' : 'SUSPENDED';
+      return m.role === 'ADMINISTRATIVO' && m.active !== false && status === 'ACTIVE';
+    });
+    if (otherActiveAdmins.length === 0) {
+      throw new Error(
+        'Não é possível remover, rebaixar ou suspender o último Administrador ativo da organização. Designe outro Administrador ativo antes de prosseguir.',
+      );
+    }
+  }
+
+  const nextStatus: MemberStatus = payload.active ? 'ACTIVE' : 'SUSPENDED';
+  const nowIso = new Date().toISOString();
+
   try {
     await updateDoc(doc(db, `organizations/${orgId}/members`, targetUser.id), {
       name: payload.name.trim(),
       role: payload.role,
       active: payload.active,
+      status: nextStatus,
       canExport: payload.canExport,
       unitIds: payload.unitIds,
       projectIds: payload.projectIds,
+      suspendedAt: payload.active ? null : nowIso,
+      suspendedByUid: payload.active ? null : actor.id,
+      suspensionReason: payload.active ? null : (payload.suspensionReason || 'Acesso suspenso pelo administrador.').trim(),
       updatedAt: serverTimestamp(),
     });
     await updateDoc(doc(db, `organizations/${orgId}/directory`, targetUser.id), {
       name: payload.name.trim(),
       role: payload.role,
       active: payload.active,
+      status: nextStatus,
       unitIds: payload.unitIds,
       projectIds: payload.projectIds,
       updatedAt: serverTimestamp(),
@@ -1772,20 +2608,42 @@ export async function updateOrgUserInFirestore(
       await updateDoc(doc(db, `userMemberships/${targetUser.id}/orgs`, orgId), {
         role: payload.role,
         active: payload.active,
+        status: nextStatus,
         updatedAt: serverTimestamp(),
       });
     } catch {
       // ignore if user hasn't accepted membership doc yet
     }
+
+    const notifId = makeId('nf');
+    await setDoc(doc(db, `organizations/${orgId}/notifications`, notifId), {
+      id: notifId,
+      organizationId: orgId,
+      targetUid: targetUser.id,
+      targetRole: payload.role,
+      type: payload.active ? 'USER_ROLE_OR_STATUS_UPDATED' : 'USER_SUSPENDED',
+      title: payload.active ? 'Perfil de acesso atualizado' : 'Acesso suspenso na organização',
+      message: payload.active
+        ? `Seu perfil foi atualizado para ${payload.role} por ${actor.name}.`
+        : `Seu acesso foi suspenso por ${actor.name}. Motivo: ${payload.suspensionReason || 'Não informado'}.`,
+      relatedId: targetUser.id,
+      actorName: actor.name,
+      read: false,
+      readAt: null,
+      createdAt: serverTimestamp(),
+    });
+
     await recordAuditEntry(orgId, {
       userId: actor.id,
       userName: actor.name,
       userRole: actor.role,
-      actionType: 'USER_UPDATED',
+      actionType: payload.active ? 'USER_UPDATED' : 'USER_SUSPENDED',
       entityType: 'User',
       entityId: targetUser.id,
       entityLabel: payload.name.trim(),
-      details: `Perfil alterado para ${payload.role}, ativo=${payload.active}.`,
+      previousValue: `role=${targetUser.role}, active=${targetUser.active}`,
+      newValue: `role=${payload.role}, active=${payload.active}, status=${nextStatus}`,
+      details: `Perfil alterado para ${payload.role}, status=${nextStatus}${payload.suspensionReason ? ` · Motivo: ${payload.suspensionReason}` : ''}.`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `organizations/${orgId}/members/${targetUser.id}`);
@@ -1942,6 +2800,8 @@ export async function createProjectInFirestore(
       sponsor: String(payload.sponsor || '').trim(),
       startDate: String(payload.startDate || ''),
       expectedEndDate: String(payload.expectedEndDate || ''),
+      baselineStartDate: payload.baselineStartDate ? String(payload.baselineStartDate) : '',
+      baselineEndDate: payload.baselineEndDate ? String(payload.baselineEndDate) : '',
       approvedBudget: budget,
       currency,
       priority: String(payload.priority || 'Média'),
@@ -2035,6 +2895,8 @@ export async function updateProjectInFirestore(
     if (payload.managerName !== undefined) patch.managerName = String(payload.managerName).trim();
     if (payload.sponsor !== undefined) patch.sponsor = String(payload.sponsor).trim();
     if (payload.startDate !== undefined) patch.startDate = String(payload.startDate);
+    if (payload.baselineStartDate !== undefined) patch.baselineStartDate = String(payload.baselineStartDate);
+    if (payload.baselineEndDate !== undefined) patch.baselineEndDate = String(payload.baselineEndDate);
     if (payload.approvedBudget !== undefined) patch.approvedBudget = Number(payload.approvedBudget);
     if (payload.currency !== undefined) patch.currency = String(payload.currency);
     if (payload.archived !== undefined) patch.archived = Boolean(payload.archived);
@@ -2117,6 +2979,8 @@ export async function getTrashedProjectDetailsFromFirestore(
     sponsor: String(p.sponsor || ''),
     startDate: String(p.startDate || ''),
     expectedEndDate: String(p.expectedEndDate || ''),
+    baselineStartDate: p.baselineStartDate ? String(p.baselineStartDate) : '',
+    baselineEndDate: p.baselineEndDate ? String(p.baselineEndDate) : '',
     approvedBudget: Number(p.approvedBudget ?? 0),
     currency: String(p.currency || 'BRL'),
     priority: String(p.priority || 'Média') as Project['priority'],
@@ -2945,6 +3809,631 @@ export async function archiveReportInFirestore(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `organizations/${org.id}/generatedReports/${id}`);
+  }
+}
+
+/* ============================================================================
+ * GOVERNANÇA MULTI-CAMADA: APROVAÇÕES, NOTIFICAÇÕES E CONSOLE DA PLATAFORMA
+ * ==========================================================================*/
+export async function reviewAccessRequestInFirestore(params: {
+  request: AccessRequest;
+  decision: 'APPROVED' | 'REJECTED';
+  assignedRole?: UserRole;
+  canExport?: boolean;
+  unitIds?: string[];
+  projectIds?: string[];
+  justification?: string;
+  actor: { uid: string; name: string; role: string };
+}): Promise<void> {
+  const { request: req, decision, actor } = params;
+  const nowIso = new Date().toISOString();
+
+  if (decision === 'APPROVED' && !params.assignedRole) {
+    throw new Error('Selecione explicitamente o perfil do usuário (ADMINISTRATIVO, USUÁRIO ou VISUALIZADOR) antes de aprovar.');
+  }
+
+  try {
+    await updateDoc(doc(db, 'accessRequests', req.id), {
+      status: decision,
+      assignedRole: decision === 'APPROVED' ? params.assignedRole : null,
+      canExport: decision === 'APPROVED' ? params.canExport !== false : true,
+      unitIds: decision === 'APPROVED' ? params.unitIds ?? [] : [],
+      projectIds: decision === 'APPROVED' ? params.projectIds ?? [] : [],
+      reviewedByUid: actor.uid,
+      reviewedByName: actor.name,
+      reviewedAt: nowIso,
+      decisionJustification: (params.justification || '').trim() || null,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (decision === 'APPROVED' && params.assignedRole) {
+      const assignedRole = params.assignedRole;
+      const canExport = params.canExport !== false;
+      const unitIds = params.unitIds ?? [];
+      const projectIds = params.projectIds ?? [];
+
+      await setDoc(doc(db, `organizations/${req.organizationId}/members`, req.requesterUid), {
+        id: req.requesterUid,
+        organizationId: req.organizationId,
+        uid: req.requesterUid,
+        name: req.requesterName,
+        email: req.requesterEmail,
+        role: assignedRole,
+        active: true,
+        status: 'ACTIVE',
+        canExport,
+        unitIds,
+        projectIds,
+        lastAccess: null,
+        approvedByUid: actor.uid,
+        approvedByName: actor.name,
+        approvedAt: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, `organizations/${req.organizationId}/directory`, req.requesterUid), {
+        id: req.requesterUid,
+        organizationId: req.organizationId,
+        uid: req.requesterUid,
+        name: req.requesterName,
+        role: assignedRole,
+        active: true,
+        status: 'ACTIVE',
+        unitIds,
+        projectIds,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, `userMemberships/${req.requesterUid}/orgs`, req.organizationId), {
+        organizationId: req.organizationId,
+        orgCode: req.orgCode,
+        orgName: req.orgName,
+        env: req.env,
+        role: assignedRole,
+        active: true,
+        status: 'ACTIVE',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const notifId = makeId('nf');
+    await setDoc(doc(db, `organizations/${req.organizationId}/notifications`, notifId), {
+      id: notifId,
+      organizationId: req.organizationId,
+      targetUid: req.requesterUid,
+      targetRole: decision === 'APPROVED' ? params.assignedRole : null,
+      type: decision === 'APPROVED' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
+      title:
+        decision === 'APPROVED'
+          ? `Acesso aprovado em ${req.orgName}`
+          : `Solicitação de acesso recusada (${req.orgName})`,
+      message:
+        decision === 'APPROVED'
+          ? `Sua solicitação foi aprovada por ${actor.name} com perfil ${params.assignedRole}.`
+          : `Sua solicitação não foi aprovada por ${actor.name}.${params.justification ? ` Motivo: ${params.justification}` : ''}`,
+      relatedId: req.id,
+      actorName: actor.name,
+      read: false,
+      readAt: null,
+      createdAt: serverTimestamp(),
+    });
+
+    await recordAuditEntry(req.organizationId, {
+      userId: actor.uid,
+      userName: actor.name,
+      userRole: actor.role,
+      actionType: decision === 'APPROVED' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
+      entityType: 'AccessRequest',
+      entityId: req.id,
+      entityLabel: `${req.requesterName} (${req.requesterEmail})`,
+      previousValue: 'PENDING',
+      newValue: decision === 'APPROVED' ? `APPROVED (${params.assignedRole})` : 'REJECTED',
+      details: `Solicitação de ${req.requesterEmail} ${decision === 'APPROVED' ? `aprovada como ${params.assignedRole}` : 'rejeitada'}${params.justification ? `. Justificativa: ${params.justification}` : '.'}`,
+    });
+
+    const pAudId = makeId('paud');
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      actorRole: actor.role,
+      organizationId: req.organizationId,
+      orgName: req.orgName,
+      actionType: decision === 'APPROVED' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
+      entityType: 'AccessRequest',
+      entityId: req.id,
+      entityLabel: `${req.requesterEmail} → ${req.orgCode}`,
+      justification: (params.justification || '').trim(),
+      details: `Solicitação de acesso analisada por ${actor.name}: ${decision}.`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `accessRequests/${req.id}`);
+  }
+}
+
+export async function markOrgNotificationReadInFirestore(
+  orgId: string,
+  notifId: string,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, `organizations/${orgId}/notifications`, notifId), {
+      read: true,
+      readAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `organizations/${orgId}/notifications/${notifId}`);
+  }
+}
+
+export async function markPlatformNotificationReadInFirestore(
+  notifId: string,
+  uid: string,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'platformNotifications', notifId), {
+      read: true,
+      readAt: new Date().toISOString(),
+      readByUid: uid,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `platformNotifications/${notifId}`);
+  }
+}
+
+export async function loadPlatformConsoleSnapshot(): Promise<PlatformConsoleSnapshot> {
+  const [orgSnap, orgReqSnap, accReqSnap, settingsSnap, notifSnap, audSnap] = await Promise.all([
+    getDocs(query(collection(db, 'organizations'), limit(200))),
+    getDocs(query(collection(db, 'orgRequests'), limit(200))),
+    getDocs(query(collection(db, 'accessRequests'), limit(250))),
+    getDoc(doc(db, 'platformSettings', 'global')),
+    getDocs(query(collection(db, 'platformNotifications'), limit(150))),
+    getDocs(query(collection(db, 'platformAuditLogs'), limit(250))),
+  ]);
+
+  const organizations = orgSnap.docs
+    .map((d) => mapOrganization(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const orgRequests = orgReqSnap.docs
+    .map((d) => mapOrgRequestRow(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const accessRequests = accReqSnap.docs
+    .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const settings: PlatformSettings = settingsSnap.exists()
+    ? {
+        id: settingsSnap.id,
+        defaultTimezone: String(settingsSnap.data().defaultTimezone || DEFAULT_TIMEZONE),
+        allowPublicOrgRegistration: settingsSnap.data().allowPublicOrgRegistration !== false,
+        allowPublicAccessRequests: settingsSnap.data().allowPublicAccessRequests !== false,
+        platformName: String(settingsSnap.data().platformName || 'ActivePMO'),
+        supportEmail: String(settingsSnap.data().supportEmail || ''),
+        updatedByUid: settingsSnap.data().updatedByUid ? String(settingsSnap.data().updatedByUid) : undefined,
+        updatedByName: settingsSnap.data().updatedByName ? String(settingsSnap.data().updatedByName) : undefined,
+        updatedAt: toIsoString(settingsSnap.data().updatedAt, new Date().toISOString()),
+      }
+    : {
+        id: 'global',
+        defaultTimezone: DEFAULT_TIMEZONE,
+        allowPublicOrgRegistration: true,
+        allowPublicAccessRequests: true,
+        platformName: 'ActivePMO',
+        supportEmail: '',
+        updatedAt: new Date().toISOString(),
+      };
+
+  const notifications: PlatformNotification[] = notifSnap.docs
+    .map((d) => {
+      const n = d.data();
+      return {
+        id: d.id,
+        type: String(n.type || ''),
+        title: String(n.title || ''),
+        message: String(n.message || ''),
+        organizationId: n.organizationId ? String(n.organizationId) : undefined,
+        orgName: n.orgName ? String(n.orgName) : undefined,
+        relatedId: n.relatedId ? String(n.relatedId) : undefined,
+        actorName: n.actorName ? String(n.actorName) : undefined,
+        read: Boolean(n.read),
+        readAt: n.readAt ? String(n.readAt) : null,
+        readByUid: n.readByUid ? String(n.readByUid) : null,
+        createdAt: toIsoString(n.createdAt, new Date().toISOString()),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const auditLogs: PlatformAuditLog[] = audSnap.docs
+    .map((d) => {
+      const a = d.data();
+      return {
+        id: d.id,
+        actorUid: String(a.actorUid || ''),
+        actorName: String(a.actorName || ''),
+        actorRole: String(a.actorRole || ''),
+        organizationId: a.organizationId ? String(a.organizationId) : undefined,
+        orgName: a.orgName ? String(a.orgName) : undefined,
+        actionType: String(a.actionType || ''),
+        entityType: String(a.entityType || ''),
+        entityId: String(a.entityId || ''),
+        entityLabel: String(a.entityLabel || ''),
+        details: String(a.details || ''),
+        previousValue: a.previousValue ? String(a.previousValue) : undefined,
+        newValue: a.newValue ? String(a.newValue) : undefined,
+        justification: a.justification ? String(a.justification) : undefined,
+        createdAt: toIsoString(a.createdAt, new Date().toISOString()),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const membersByOrg: Record<string, UserAccount[]> = {};
+  await Promise.all(
+    organizations.map(async (org) => {
+      try {
+        const mSnap = await getDocs(query(collection(db, `organizations/${org.id}/members`), limit(150)));
+        membersByOrg[org.id] = mSnap.docs.map((m) => mapMember(m.id, m.data() as Record<string, unknown>));
+      } catch {
+        membersByOrg[org.id] = [];
+      }
+    }),
+  );
+
+  return {
+    organizations,
+    orgRequests,
+    accessRequests,
+    settings,
+    notifications,
+    auditLogs,
+    membersByOrg,
+  };
+}
+
+export async function approvePendingOrgAndDesignateFirstUserInFirestore(params: {
+  orgRequest: OrgApprovalRequest;
+  designatedRole: UserRole;
+  justification?: string;
+  actor: { uid: string; name: string };
+}): Promise<void> {
+  const { orgRequest: req, designatedRole, actor } = params;
+  const nowIso = new Date().toISOString();
+  const orgId = req.organizationId;
+
+  try {
+    await updateDoc(doc(db, 'organizations', orgId), {
+      status: 'ACTIVE',
+      approvedByUid: actor.uid,
+      approvedByName: actor.name,
+      approvedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+
+    await updateDoc(doc(db, 'orgDirectory', orgCodeDirKey(req.env, req.orgCode)), {
+      status: 'ACTIVE',
+      statusReason: '',
+    });
+
+    const cleanTaxDigits = normalizeTaxIdDigits(req.taxId || '');
+    if (cleanTaxDigits.length >= 4) {
+      try {
+        await updateDoc(doc(db, 'taxIdDirectory', taxIdDirKey(req.env, req.taxId || '')), {
+          status: 'ACTIVE',
+        });
+      } catch {
+        // ignore if taxIdDirectory doc doesn't exist
+      }
+    }
+
+    await updateDoc(doc(db, 'orgRequests', req.id), {
+      status: 'APPROVED',
+      designatedAdminUid: req.requesterUid,
+      designatedAdminRole: designatedRole,
+      reviewedByUid: actor.uid,
+      reviewedByName: actor.name,
+      reviewedAt: nowIso,
+      decisionJustification: (params.justification || '').trim() || null,
+      updatedAt: serverTimestamp(),
+    });
+
+    // Atualiza eventual accessRequest vinculado (NEW_ORG_FIRST_ACCESS)
+    const linkedReqs = await getDocs(
+      query(collection(db, 'accessRequests'), where('organizationId', '==', orgId), limit(50)),
+    );
+    for (const d of linkedReqs.docs) {
+      const data = d.data();
+      if (data.requesterUid === req.requesterUid && data.status === 'PENDING') {
+        await updateDoc(d.ref, {
+          status: 'APPROVED',
+          assignedRole: designatedRole,
+          canExport: true,
+          unitIds: [],
+          projectIds: [],
+          reviewedByUid: actor.uid,
+          reviewedByName: actor.name,
+          reviewedAt: nowIso,
+          decisionJustification: (params.justification || '').trim() || null,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Cria vínculo de membro somente após aprovação explícita
+    await setDoc(doc(db, `organizations/${orgId}/members`, req.requesterUid), {
+      id: req.requesterUid,
+      organizationId: orgId,
+      uid: req.requesterUid,
+      name: req.requesterName,
+      email: req.requesterEmail,
+      role: designatedRole,
+      active: true,
+      status: 'ACTIVE',
+      canExport: true,
+      unitIds: [],
+      projectIds: [],
+      lastAccess: null,
+      approvedByUid: actor.uid,
+      approvedByName: actor.name,
+      approvedAt: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, `organizations/${orgId}/directory`, req.requesterUid), {
+      id: req.requesterUid,
+      organizationId: orgId,
+      uid: req.requesterUid,
+      name: req.requesterName,
+      role: designatedRole,
+      active: true,
+      status: 'ACTIVE',
+      unitIds: [],
+      projectIds: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, `userMemberships/${req.requesterUid}/orgs`, orgId), {
+      organizationId: orgId,
+      orgCode: req.orgCode,
+      orgName: req.orgName,
+      env: req.env,
+      role: designatedRole,
+      active: true,
+      status: 'ACTIVE',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const defaultRates: Record<string, number> = { BRL: 1, USD: 5.7, EUR: 6.1, GBP: 7.2 };
+    for (const curr of CURRENCIES) {
+      await setDoc(doc(db, `organizations/${orgId}/exchangeRates`, curr), {
+        id: `rate-${curr.toLowerCase()}`,
+        organizationId: orgId,
+        currency: curr,
+        rateToBase: curr === req.baseCurrency ? 1 : defaultRates[curr] ?? 1,
+        updatedBy: curr === req.baseCurrency ? 'Moeda Base' : 'Aprovação Plataforma',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const notifId = makeId('nf');
+    await setDoc(doc(db, `organizations/${orgId}/notifications`, notifId), {
+      id: notifId,
+      organizationId: orgId,
+      targetUid: req.requesterUid,
+      targetRole: designatedRole,
+      type: 'ORG_APPROVED',
+      title: `Organização ${req.orgName} aprovada`,
+      message: `A organização ${req.orgName} foi ativada na plataforma. Seu perfil inicial designado é ${designatedRole}.`,
+      relatedId: req.id,
+      actorName: actor.name,
+      read: false,
+      readAt: null,
+      createdAt: serverTimestamp(),
+    });
+
+    const pAudId = makeId('paud');
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      actorRole: 'PLATFORM_ADMIN',
+      organizationId: orgId,
+      orgName: req.orgName,
+      actionType: 'ORG_APPROVED',
+      entityType: 'Organization',
+      entityId: orgId,
+      entityLabel: `${req.orgCode} · ${req.orgName}`,
+      previousValue: 'PENDING',
+      newValue: `ACTIVE (${req.requesterEmail} -> ${designatedRole})`,
+      justification: (params.justification || '').trim(),
+      details: `Organização ${req.orgName} aprovada com usuário inicial ${req.requesterEmail} designado como ${designatedRole}.`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `organizations/${orgId}`);
+  }
+}
+
+export async function rejectPendingOrgInFirestore(params: {
+  orgRequest: OrgApprovalRequest;
+  justification: string;
+  actor: { uid: string; name: string };
+}): Promise<void> {
+  const { orgRequest: req, justification, actor } = params;
+  const nowIso = new Date().toISOString();
+  const reason = justification.trim() || 'Solicitação recusada pela administração da plataforma.';
+
+  try {
+    await updateDoc(doc(db, 'organizations', req.organizationId), {
+      status: 'REJECTED',
+      rejectedAt: nowIso,
+      rejectionReason: reason,
+      updatedAt: serverTimestamp(),
+    });
+
+    await updateDoc(doc(db, 'orgDirectory', orgCodeDirKey(req.env, req.orgCode)), {
+      status: 'REJECTED',
+      statusReason: reason,
+    });
+
+    const cleanTaxDigits = normalizeTaxIdDigits(req.taxId || '');
+    if (cleanTaxDigits.length >= 4) {
+      try {
+        await updateDoc(doc(db, 'taxIdDirectory', taxIdDirKey(req.env, req.taxId || '')), {
+          status: 'REJECTED',
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    await updateDoc(doc(db, 'orgRequests', req.id), {
+      status: 'REJECTED',
+      reviewedByUid: actor.uid,
+      reviewedByName: actor.name,
+      reviewedAt: nowIso,
+      decisionJustification: reason,
+      updatedAt: serverTimestamp(),
+    });
+
+    const linkedReqs = await getDocs(
+      query(collection(db, 'accessRequests'), where('organizationId', '==', req.organizationId), limit(50)),
+    );
+    for (const d of linkedReqs.docs) {
+      if (d.data().status === 'PENDING') {
+        await updateDoc(d.ref, {
+          status: 'REJECTED',
+          reviewedByUid: actor.uid,
+          reviewedByName: actor.name,
+          reviewedAt: nowIso,
+          decisionJustification: reason,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const pAudId = makeId('paud');
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      actorRole: 'PLATFORM_ADMIN',
+      organizationId: req.organizationId,
+      orgName: req.orgName,
+      actionType: 'ORG_REJECTED',
+      entityType: 'Organization',
+      entityId: req.organizationId,
+      entityLabel: `${req.orgCode} · ${req.orgName}`,
+      previousValue: 'PENDING',
+      newValue: 'REJECTED',
+      justification: reason,
+      details: `Solicitação da organização ${req.orgName} rejeitada. Motivo: ${reason}`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `orgRequests/${req.id}`);
+  }
+}
+
+export async function setOrganizationStatusInFirestore(params: {
+  org: Organization;
+  nextStatus: 'ACTIVE' | 'SUSPENDED';
+  reason?: string;
+  actor: { uid: string; name: string };
+}): Promise<void> {
+  const { org, nextStatus, reason, actor } = params;
+  const nowIso = new Date().toISOString();
+  const env: AppEnvironment = org.env === 'TEST' ? 'TEST' : 'OFFICIAL';
+
+  try {
+    await updateDoc(doc(db, 'organizations', org.id), {
+      status: nextStatus,
+      suspendedAt: nextStatus === 'SUSPENDED' ? nowIso : null,
+      suspendedByUid: nextStatus === 'SUSPENDED' ? actor.uid : null,
+      suspensionReason: nextStatus === 'SUSPENDED' ? (reason || 'Organização suspensa pela plataforma.').trim() : null,
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      await updateDoc(doc(db, 'orgDirectory', orgCodeDirKey(env, org.code)), {
+        status: nextStatus,
+        statusReason: nextStatus === 'SUSPENDED' ? (reason || 'Organização suspensa pela plataforma.').trim() : '',
+      });
+    } catch {
+      // ignore if sandbox org has no directory entry
+    }
+
+    if (org.taxId && normalizeTaxIdDigits(org.taxId).length >= 4) {
+      try {
+        await updateDoc(doc(db, 'taxIdDirectory', taxIdDirKey(env, org.taxId)), {
+          status: nextStatus,
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    const pAudId = makeId('paud');
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      actorRole: 'PLATFORM_ADMIN',
+      organizationId: org.id,
+      orgName: org.name,
+      actionType: nextStatus === 'SUSPENDED' ? 'ORG_SUSPENDED' : 'ORG_REACTIVATED',
+      entityType: 'Organization',
+      entityId: org.id,
+      entityLabel: `${org.code} · ${org.name}`,
+      previousValue: org.status || 'ACTIVE',
+      newValue: nextStatus,
+      justification: (reason || '').trim(),
+      details: `Status da organização ${org.name} alterado para ${nextStatus}.${reason ? ` Motivo: ${reason}` : ''}`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `organizations/${org.id}`);
+  }
+}
+
+export async function updatePlatformSettingsInFirestore(
+  settings: Omit<PlatformSettings, 'id' | 'updatedAt'>,
+  actor: { uid: string; name: string },
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'platformSettings', 'global'), {
+      id: 'global',
+      defaultTimezone: settings.defaultTimezone || DEFAULT_TIMEZONE,
+      allowPublicOrgRegistration: settings.allowPublicOrgRegistration,
+      allowPublicAccessRequests: settings.allowPublicAccessRequests,
+      platformName: (settings.platformName || 'ActivePMO').trim(),
+      supportEmail: (settings.supportEmail || '').trim(),
+      updatedByUid: actor.uid,
+      updatedByName: actor.name,
+      updatedAt: serverTimestamp(),
+    });
+
+    const pAudId = makeId('paud');
+    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      actorRole: 'PLATFORM_ADMIN',
+      actionType: 'PLATFORM_SETTINGS_UPDATED',
+      entityType: 'PlatformSettings',
+      entityId: 'global',
+      entityLabel: 'Configurações Globais da Plataforma',
+      details: `Parâmetros globais atualizados (fuso=${settings.defaultTimezone}, novoOrg=${settings.allowPublicOrgRegistration}, solAcesso=${settings.allowPublicAccessRequests}).`,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'platformSettings/global');
   }
 }
 

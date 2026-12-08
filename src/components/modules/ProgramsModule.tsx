@@ -10,6 +10,7 @@ import {
 } from '../../lib/ppmService';
 import type { PortfolioSnapshot, Program, ProgramStatus, UserAccount } from '../../types/ppm';
 import { CURRENCIES, PROGRAM_STATUSES } from '../../types/ppm';
+import { DecimalInput } from '../ui/DecimalInput';
 import { Modal } from '../ui/ToastAndModal';
 
 export function ProgramsModule({
@@ -45,7 +46,7 @@ export function ProgramsModule({
     startDate: '',
     expectedEndDate: '',
     status: 'Em andamento' as ProgramStatus,
-    approvedBudget: '0',
+    approvedBudget: 0,
     currency: snapshot.organization.baseCurrency,
   });
 
@@ -71,7 +72,7 @@ export function ProgramsModule({
       startDate: new Date().toISOString().slice(0, 10),
       expectedEndDate: '',
       status: 'Em andamento',
-      approvedBudget: '0',
+      approvedBudget: 0,
       currency: snapshot.organization.baseCurrency,
     });
     setModalOpen(true);
@@ -89,7 +90,7 @@ export function ProgramsModule({
       startDate: p.startDate,
       expectedEndDate: p.expectedEndDate,
       status: p.status,
-      approvedBudget: String(p.approvedBudget),
+      approvedBudget: p.approvedBudget,
       currency: p.currency,
     });
     setModalOpen(true);
@@ -403,11 +404,9 @@ export function ProgramsModule({
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">{tr('Orçamento Aprovado', 'Approved Budget')}</label>
-              <input
-                type="number"
-                min="0"
+              <DecimalInput
                 value={form.approvedBudget}
-                onChange={(e) => setForm({ ...form, approvedBudget: e.target.value })}
+                onChange={(val) => setForm({ ...form, approvedBudget: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>

@@ -21,6 +21,7 @@ import {
   filterProjects,
   formatCompactCurrency,
   formatDateBR,
+  formatIsoWeekLabel,
   getStatusBadgeClass,
 } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
@@ -244,7 +245,7 @@ export function ExecutiveDashboard({
             {tr('Painel Executivo do Portfólio', 'Executive Portfolio Dashboard')}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            {snapshot.organization.name} · {tr('Período', 'Period')} {filters.referencePeriod} ·{' '}
+            {snapshot.organization.name} · {tr('Período', 'Period')} {formatIsoWeekLabel(filters.referencePeriod, lang)} ·{' '}
             {filters.unitId === 'ALL'
               ? tr('Visão Consolidada (ALL)', 'Consolidated View (ALL)')
               : unitMap.get(filters.unitId)?.name ?? tr('Unidade', 'Unit')}
@@ -439,7 +440,10 @@ export function ExecutiveDashboard({
         <div className="flex items-center justify-between gap-4 pb-3 border-b border-slate-200 dark:border-slate-800">
           <div>
             <h2 className="font-display text-base font-bold text-[#0F2942] dark:text-white">
-              {tr(`A. Resumo Executivo (${filters.referencePeriod})`, `A. Executive Summary (${filters.referencePeriod})`)}
+              {tr(
+                `A. Resumo Executivo (${formatIsoWeekLabel(filters.referencePeriod, lang)})`,
+                `A. Executive Summary (${formatIsoWeekLabel(filters.referencePeriod, lang)})`,
+              )}
             </h2>
             {currentSummary && (
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">

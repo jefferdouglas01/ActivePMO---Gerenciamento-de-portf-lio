@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, ChevronRight, Building2, Network, Users, Shield, FolderKanban } from 'lucide-react';
+import { DEFAULT_TIMEZONE, getCurrentIsoWeekKey } from '../../lib/formatters';
 import { useLanguage } from '../../lib/i18n';
 import {
   createOrgUserInFirestore,
@@ -10,7 +11,8 @@ import {
   updateOrganizationSettings,
 } from '../../lib/ppmService';
 import type { AppEnvironment, PortfolioSnapshot, UserAccount, UserRole } from '../../types/ppm';
-import { CURRENCIES } from '../../types/ppm';
+import { CURRENCIES, ORGANIZATION_TIMEZONES } from '../../types/ppm';
+import { DecimalInput } from '../ui/DecimalInput';
 
 export function OnboardingWizard({
   snapshot,
@@ -36,7 +38,10 @@ export function OnboardingWizard({
   const [taxId, setTaxId] = useState(snapshot.organization.taxId);
   const [segment, setSegment] = useState(snapshot.organization.segment);
   const [baseCurrency, setBaseCurrency] = useState(snapshot.organization.baseCurrency);
-  const [currentPeriod, setCurrentPeriod] = useState(snapshot.organization.currentPeriod);
+  const [timezone, setTimezone] = useState(snapshot.organization.timezone || DEFAULT_TIMEZONE);
+  const [currentPeriod, setCurrentPeriod] = useState(
+    snapshot.organization.currentPeriod || getCurrentIsoWeekKey(snapshot.organization.timezone || DEFAULT_TIMEZONE),
+  );
 
   // Step 2: Nova Unidade
   const [unitCode, setUnitCode] = useState('');
@@ -59,7 +64,7 @@ export function OnboardingWizard({
   const [prjName, setPrjName] = useState('');
   const [prjUnitId, setPrjUnitId] = useState(snapshot.units[0]?.id ?? '');
   const [prjProgramId, setPrjProgramId] = useState('');
-  const [prjBudget, setPrjBudget] = useState('');
+  const [prjBudget, setPrjBudget] = useState<number>(0);
 
   const saveCompany = async () => {
     setSaving(true);
@@ -71,6 +76,7 @@ export function OnboardingWizard({
           taxId,
           segment,
           baseCurrency,
+          timezone,
           currentPeriod,
         },
         user,
@@ -186,7 +192,7 @@ export function OnboardingWizard({
           name: prjName,
           unitId: prjUnitId || snapshot.units[0]?.id,
           programId: prjProgramId || null,
-          approvedBudget: Number(prjBudget) || 0,
+          approvedBudget: prjBudget,
           currency: baseCurrency,
           status: 'No prazo',
         },
@@ -195,7 +201,7 @@ export function OnboardingWizard({
       );
       setPrjCode('');
       setPrjName('');
-      setPrjBudget('');
+      setPrjBudget(0);
       await onRefresh();
       onNotify('success', tr('Projeto cadastrado no portfólio.', 'Project added to portfolio.'));
     } catch (err) {
@@ -338,16 +344,36 @@ export function OnboardingWizard({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    {tr('Período Atual', 'Current Period')}
+                    {tr('Fuso Horário', 'Timezone')}
                   </label>
-                  <input
-                    type="text"
-                    value={currentPeriod}
-                    onChange={(e) => setCurrentPeriod(e.target.value)}
-                    placeholder="2026-W49"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
-                  />
+                  <select
+                    value={timezone}
+                    onChange={(e) => {
+                      const nextTz = e.target.value;
+                      setTimezone(nextTz);
+                      setCurrentPeriod(getCurrentIsoWeekKey(nextTz));
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  >
+                    {ORGANIZATION_TIMEZONES.map((tz) => (
+                      <option key={tz} value={tz}>
+                        {tz}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  {tr('Semana ISO Atual (Automática)', 'Current ISO Week (Auto)')}
+                </label>
+                <input
+                  type="text"
+                  value={currentPeriod}
+                  onChange={(e) => setCurrentPeriod(e.target.value)}
+                  placeholder={getCurrentIsoWeekKey(timezone)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+                />
               </div>
             </div>
             <div className="flex justify-end pt-4">
@@ -759,12 +785,10 @@ export function OnboardingWizard({
                           </option>
                         ))}
                     </select>
-                    <input
-                      type="number"
-                      min="0"
+                    <DecimalInput
                       value={prjBudget}
-                      onChange={(e) => setPrjBudget(e.target.value)}
-                      placeholder={tr(`Orçamento (${baseCurrency})`, `Budget (${baseCurrency})`)}
+                      onChange={setPrjBudget}
+                      placeholder={tr(`Orçamento (${baseCurrency}) ex: 1.150.585,40`, `Budget (${baseCurrency})`)}
                       className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
                     />
                     <button

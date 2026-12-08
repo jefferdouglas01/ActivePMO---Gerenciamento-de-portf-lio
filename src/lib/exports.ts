@@ -8,7 +8,16 @@ import type {
   Project,
   ReportTypeId,
 } from '../types/ppm';
-import { convertToBaseCurrency, formatCurrency, formatDateBR, formatDateTimeBR } from './formatters';
+import {
+  calculateScheduleVarianceDays,
+  convertToBaseCurrency,
+  formatCurrency,
+  formatDateBR,
+  formatDateTimeBR,
+  formatExpectedDeviation,
+  getCurrentIsoWeekKey,
+  parseBrazilianNumber,
+} from './formatters';
 import { translateEnum, type Language } from './i18n';
 
 export interface FilteredReportBundle {
@@ -354,7 +363,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
   const progMap = new Map(snapshot.programs.map((p) => [p.id, p]));
   const finMap = new Map(snapshot.financials.map((f) => [f.projectId, f]));
 
-  const referencePeriod = filters.referencePeriod || org.currentPeriod;
+  const referencePeriod = filters.referencePeriod || org.currentPeriod || getCurrentIsoWeekKey(org.timezone);
   const unitLabel =
     frozenIdentity?.unitLabel ??
     (filters.unitId === 'ALL'
@@ -427,12 +436,24 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
       totalDeviationBase += convertToBaseCurrency(deviation, curr, org.baseCurrency, snapshot.exchangeRates);
     }
 
+    const totalDevPres = formatExpectedDeviation(totalDeviationBase, org.baseCurrency, lang);
     cursorY = drawKpiRow(doc, cursorY, [
       { label: tr(`BUDGET TOTAL (${org.baseCurrency})`, `TOTAL BUDGET (${org.baseCurrency})`), value: formatCurrency(totalBudgetBase, org.baseCurrency, lang) },
       { label: tr(`COMMITTED (${org.baseCurrency})`, `COMMITTED (${org.baseCurrency})`), value: formatCurrency(totalCommittedBase, org.baseCurrency, lang) },
       { label: tr(`FORECAST (${org.baseCurrency})`, `FORECAST (${org.baseCurrency})`), value: formatCurrency(totalForecastBase, org.baseCurrency, lang) },
-      { label: tr(`DESVIO ESPERADO (${org.baseCurrency})`, `EXPECTED DEVIATION (${org.baseCurrency})`), value: formatCurrency(totalDeviationBase, org.baseCurrency, lang) },
+      { label: tr(`DESVIO ESPERADO (${org.baseCurrency})`, `EXPECTED DEVIATION (${org.baseCurrency})`), value: totalDevPres.text },
     ]);
+
+    const rowDevColors = filteredProjects.map((p) => {
+      const f = finMap.get(p.id);
+      const curr = f?.currency ?? p.currency;
+      const budget = f?.budget ?? p.approvedBudget;
+      const committed = f?.committed ?? 0;
+      const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
+      const forecast = f?.forecast ?? committed + remaining;
+      const deviation = f?.expectedDeviation ?? forecast - budget;
+      return formatExpectedDeviation(deviation, curr, lang).pdfColor;
+    });
 
     cursorY = drawSectionHeading(doc, cursorY, tr('A. QUADRO FINANCEIRO CONSOLIDADO POR PROJETO', 'A. CONSOLIDATED PROJECT FINANCIALS'));
     autoTable(doc, {
@@ -473,11 +494,17 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
               formatCurrency(committed, curr, lang),
               formatCurrency(remaining, curr, lang),
               formatCurrency(forecast, curr, lang),
-              formatCurrency(deviation, curr, lang),
+              formatExpectedDeviation(deviation, curr, lang).text,
               formatCurrency(forecastBase, org.baseCurrency, lang),
             ];
           })
         : [[tr('Nenhum projeto financeiro no filtro.', 'No financial records for selected filters.'), '', '', '', '', '', '', '', '', '']],
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.column.index === 8 && rowDevColors[data.row.index]) {
+          data.cell.styles.textColor = rowDevColors[data.row.index];
+          data.cell.styles.fontStyle = 'bold';
+        }
+      },
     });
   } else if (reportType === 'critical-points') {
     const escalated = allCriticalPoints.filter((c) => c.status === 'Escalado').length;
@@ -722,6 +749,21 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
       const f = finMap.get(p.id);
       const upd = updatesInPeriod.find((x) => x.projectId === p.id) || latestUpdateByProj.get(p.id);
 
+      const projDevPres = formatExpectedDeviation(f?.expectedDeviation ?? 0, f?.currency ?? p.currency, lang);
+      const baselineStr =
+        p.baselineStartDate || p.baselineEndDate
+          ? `${formatDateBR(p.baselineStartDate, lang)} → ${formatDateBR(p.baselineEndDate, lang)}`
+          : '—';
+      const varDays = calculateScheduleVarianceDays(p.expectedEndDate, p.baselineEndDate);
+      const varStr =
+        varDays === null
+          ? '—'
+          : varDays > 0
+            ? `+${varDays}d (${tr('atraso vs LB', 'delay vs BL')})`
+            : varDays < 0
+              ? `${varDays}d (${tr('adiantado', 'ahead')})`
+              : tr('No prazo (0d)', 'On baseline (0d)');
+
       cursorY = drawSectionHeading(doc, cursorY, `${p.code} — ${p.name}`);
       autoTable(doc, {
         startY: cursorY,
@@ -733,11 +775,18 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
         body: [
           [tr('Unidade', 'Unit'), u ? `${u.code} · ${u.name}` : '—', tr('Programa', 'Program'), prg ? `${prg.code} · ${prg.name}` : tr('Independente', 'Standalone')],
           [tr('Gerente / Sponsor', 'Manager / Sponsor'), `${p.managerName || '—'} / ${p.sponsor || '—'}`, 'Status / Prioridade', `${translateEnum(p.status, lang)} / ${translateEnum(p.priority, lang)}`],
-          [tr('Avanço Físico / Financeiro', 'Physical / Financial'), `${p.physicalProgress}% / ${p.financialProgress}%`, tr('Prazo Previsto', 'Expected End'), `${formatDateBR(p.startDate, lang)} → ${formatDateBR(p.expectedEndDate, lang)}`],
-          ['Budget / Forecast', `${formatCurrency(f?.budget ?? p.approvedBudget, f?.currency ?? p.currency, lang)} / ${formatCurrency(f?.forecast ?? p.approvedBudget, f?.currency ?? p.currency, lang)}`, tr('Desvio Esperado', 'Expected Deviation'), formatCurrency(f?.expectedDeviation ?? 0, f?.currency ?? p.currency, lang)],
+          [tr('Avanço Físico / Financeiro', 'Physical / Financial'), `${p.physicalProgress}% / ${p.financialProgress}%`, tr('Prazo Previsto', 'Expected Schedule'), `${formatDateBR(p.startDate, lang)} → ${formatDateBR(p.expectedEndDate, lang)}`],
+          [tr('Linha de Base (Datas)', 'Baseline Dates'), baselineStr, tr('Desvio de Prazo (vs LB)', 'Schedule Variance'), varStr],
+          ['Budget / Forecast', `${formatCurrency(f?.budget ?? p.approvedBudget, f?.currency ?? p.currency, lang)} / ${formatCurrency(f?.forecast ?? p.approvedBudget, f?.currency ?? p.currency, lang)}`, tr('Desvio Esperado', 'Expected Deviation'), projDevPres.text],
           [tr('Atividades Realizadas', 'Completed Activities'), upd?.activitiesDone || '—', tr('Próximos Passos', 'Next Steps'), upd?.nextActivities || '—'],
           [tr('Fatos Relevantes', 'Key Highlights'), upd?.relevantFacts || '—', tr('Dificuldades / Pontos Críticos', 'Difficulties / Issues'), upd?.criticalPointsSummary || upd?.difficulties || '—'],
         ],
+        didParseCell: (data) => {
+          if (data.section === 'body' && data.row.index === 4 && data.column.index === 3) {
+            data.cell.styles.textColor = projDevPres.pdfColor;
+            data.cell.styles.fontStyle = 'bold';
+          }
+        },
       });
       cursorY = getLastTableY(doc, cursorY) + 7;
 
@@ -836,6 +885,14 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
     cursorY = getLastTableY(doc, cursorY) + 7;
 
     if (reportType === 'portfolio-consolidated') {
+      const b2DevColors = filteredProjects.map((p) => {
+        const f = finMap.get(p.id);
+        const curr = f?.currency ?? p.currency;
+        const b = f?.budget ?? p.approvedBudget;
+        const fc = f?.forecast ?? b;
+        const dev = f?.expectedDeviation ?? fc - b;
+        return formatExpectedDeviation(dev, curr, lang).pdfColor;
+      });
       cursorY = drawSectionHeading(doc, cursorY, tr('B2. RESUMO FINANCEIRO DO PORTFÓLIO', 'B2. PORTFOLIO FINANCIAL SUMMARY'));
       autoTable(doc, {
         startY: cursorY,
@@ -857,9 +914,15 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
             formatCurrency(b, curr, lang),
             formatCurrency(cm, curr, lang),
             formatCurrency(fc, curr, lang),
-            formatCurrency(dev, curr, lang),
+            formatExpectedDeviation(dev, curr, lang).text,
           ];
         }),
+        didParseCell: (data) => {
+          if (data.section === 'body' && data.column.index === 5 && b2DevColors[data.row.index]) {
+            data.cell.styles.textColor = b2DevColors[data.row.index];
+            data.cell.styles.fontStyle = 'bold';
+          }
+        },
       });
       cursorY = getLastTableY(doc, cursorY) + 7;
     }
@@ -1067,23 +1130,32 @@ export function exportPortfolioToExcel(bundle: FilteredReportBundle): void {
   const wb = XLSX.utils.book_new();
 
   // Aba 1: Projetos
-  const projRows = filteredProjects.map((p) => ({
-    [tr('Código', 'Code')]: p.code,
-    [tr('Projeto', 'Project')]: p.name,
-    [tr('Unidade', 'Unit')]: unitMap.get(p.unitId) ?? '—',
-    [tr('Programa', 'Program')]: p.programId ? progMap.get(p.programId) ?? '—' : tr('Independente', 'Standalone'),
-    [tr('Responsável', 'Manager')]: p.managerName,
-    Status: translateEnum(p.status, lang),
-    [tr('Prioridade', 'Priority')]: translateEnum(p.priority, lang),
-    [tr('Avanço Físico (%)', 'Physical Progress (%)')]: p.physicalProgress,
-    [tr('Avanço Financeiro (%)', 'Financial Progress (%)')]: p.financialProgress,
-    [tr('Última Atualização', 'Last Updated')]: formatDateBR(p.updatedAt, lang),
-  }));
+  const projRows = filteredProjects.map((p) => {
+    const varDays = calculateScheduleVarianceDays(p.expectedEndDate, p.baselineEndDate);
+    return {
+      [tr('Código', 'Code')]: p.code,
+      [tr('Projeto', 'Project')]: p.name,
+      [tr('Unidade', 'Unit')]: unitMap.get(p.unitId) ?? '—',
+      [tr('Programa', 'Program')]: p.programId ? progMap.get(p.programId) ?? '—' : tr('Independente', 'Standalone'),
+      [tr('Responsável', 'Manager')]: p.managerName,
+      [tr('Início Previsto', 'Planned Start')]: formatDateBR(p.startDate, lang),
+      [tr('Término Previsto', 'Planned End')]: formatDateBR(p.expectedEndDate, lang),
+      [tr('Início Linha de Base', 'Baseline Start')]: formatDateBR(p.baselineStartDate, lang),
+      [tr('Término Linha de Base', 'Baseline End')]: formatDateBR(p.baselineEndDate, lang),
+      [tr('Variação de Prazo (dias)', 'Schedule Variance (days)')]: varDays === null ? '—' : varDays,
+      Status: translateEnum(p.status, lang),
+      [tr('Prioridade', 'Priority')]: translateEnum(p.priority, lang),
+      [tr('Avanço Físico (%)', 'Physical Progress (%)')]: p.physicalProgress,
+      [tr('Avanço Financeiro (%)', 'Financial Progress (%)')]: p.financialProgress,
+      [tr('Última Atualização', 'Last Updated')]: formatDateBR(p.updatedAt, lang),
+    };
+  });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(projRows), tr('Portfólio', 'Portfolio'));
 
   // Aba 2: Financeiro
   const finRows = filteredProjects.map((p) => {
     const f = finMap.get(p.id);
+    const curr = f?.currency ?? p.currency;
     const budget = f?.budget ?? p.approvedBudget;
     const ytd = f?.ytdBooked ?? 0;
     const committed = f?.committed ?? 0;
@@ -1094,19 +1166,21 @@ export function exportPortfolioToExcel(bundle: FilteredReportBundle): void {
       [tr('Código', 'Code')]: p.code,
       [tr('Projeto', 'Project')]: p.name,
       [tr('Unidade', 'Unit')]: unitMap.get(p.unitId) ?? '—',
-      [tr('Moeda', 'Currency')]: f?.currency ?? p.currency,
-      Budget: budget,
-      'YTD (Booked)': ytd,
-      Committed: committed,
-      'Remaining to Commit': remaining,
-      Forecast: forecast,
-      'Expected Deviation': deviation,
-      [`Forecast (${org.baseCurrency})`]: Math.round(
-        convertToBaseCurrency(forecast, f?.currency ?? p.currency, org.baseCurrency, snapshot.exchangeRates),
+      [tr('Moeda', 'Currency')]: curr,
+      Budget: Number(budget.toFixed(2)),
+      'YTD (Booked)': Number(ytd.toFixed(2)),
+      Committed: Number(committed.toFixed(2)),
+      'Remaining to Commit': Number(remaining.toFixed(2)),
+      Forecast: Number(forecast.toFixed(2)),
+      'Expected Deviation': Number(deviation.toFixed(2)),
+      [tr('Desvio Esperado (Formatado)', 'Expected Deviation (Formatted)')]: formatExpectedDeviation(deviation, curr, lang).text,
+      [`Forecast (${org.baseCurrency})`]: Number(
+        convertToBaseCurrency(forecast, curr, org.baseCurrency, snapshot.exchangeRates).toFixed(2),
       ),
     };
   });
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(finRows), tr('Financeiro', 'Financials'));
+  const finSheet = XLSX.utils.json_to_sheet(finRows);
+  XLSX.utils.book_append_sheet(wb, finSheet, tr('Financeiro', 'Financials'));
 
   // Aba 3: Pontos Críticos
   const cpRows = snapshot.criticalPoints
@@ -1204,15 +1278,17 @@ export async function parseFinancialExcelFile(file: File): Promise<
     .map((r) => {
       const code = String(r.projectCode ?? r.Codigo ?? r.Código ?? r.codigo ?? '').trim().toUpperCase();
       if (!code) return null;
+      const toNum = (v: unknown) =>
+        typeof v === 'number' ? v : parseBrazilianNumber(v == null ? '' : String(v));
       const remRaw = r.remainingToCommit ?? r['Remaining to Commit'] ?? r.Remaining;
       return {
         projectCode: code,
         currency: String(r.currency ?? r.Moeda ?? 'BRL').trim().toUpperCase(),
-        budget: Number(r.budget ?? r.Budget ?? 0) || 0,
-        ytdBooked: Number(r.ytdBooked ?? r['YTD (Booked)'] ?? r.YTD ?? 0) || 0,
-        committed: Number(r.committed ?? r.Committed ?? 0) || 0,
+        budget: toNum(r.budget ?? r.Budget ?? 0),
+        ytdBooked: toNum(r.ytdBooked ?? r['YTD (Booked)'] ?? r.YTD ?? 0),
+        committed: toNum(r.committed ?? r.Committed ?? 0),
         remainingToCommit:
-          remRaw !== undefined && remRaw !== null && remRaw !== '' ? Number(remRaw) || 0 : undefined,
+          remRaw !== undefined && remRaw !== null && remRaw !== '' ? toNum(remRaw) : undefined,
       };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null);

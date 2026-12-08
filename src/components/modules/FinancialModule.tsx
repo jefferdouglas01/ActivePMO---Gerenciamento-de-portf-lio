@@ -6,7 +6,12 @@ import {
   exportPortfolioToPDF,
   parseFinancialExcelFile,
 } from '../../lib/exports';
-import { convertToBaseCurrency, formatCurrency, formatDateTimeBR } from '../../lib/formatters';
+import {
+  convertToBaseCurrency,
+  formatCurrency,
+  formatDateTimeBR,
+  formatExpectedDeviation,
+} from '../../lib/formatters';
 import { syncExchangeRatesInFirestore } from '../../lib/fxClient';
 import { useLanguage } from '../../lib/i18n';
 import {
@@ -18,6 +23,7 @@ import {
 } from '../../lib/ppmService';
 import type { DashboardFilters, PortfolioSnapshot, Project, UserAccount } from '../../types/ppm';
 import { calculateFinancialMetrics, CURRENCIES } from '../../types/ppm';
+import { DecimalInput } from '../ui/DecimalInput';
 import { Modal } from '../ui/ToastAndModal';
 
 export function FinancialModule({
@@ -77,10 +83,10 @@ export function FinancialModule({
   const [editProject, setEditProject] = useState<Project | null>(null);
   const [finForm, setFinForm] = useState({
     currency: baseCurrency,
-    budget: '0',
-    ytdBooked: '0',
-    committed: '0',
-    remainingToCommit: '0',
+    budget: 0,
+    ytdBooked: 0,
+    committed: 0,
+    remainingToCommit: 0,
     manualRemainingOverride: false,
     note: '',
   });
@@ -90,10 +96,10 @@ export function FinancialModule({
     setEditProject(p);
     setFinForm({
       currency: f?.currency ?? p.currency,
-      budget: String(f?.budget ?? p.approvedBudget),
-      ytdBooked: String(f?.ytdBooked ?? 0),
-      committed: String(f?.committed ?? 0),
-      remainingToCommit: String(f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0))),
+      budget: f?.budget ?? p.approvedBudget,
+      ytdBooked: f?.ytdBooked ?? 0,
+      committed: f?.committed ?? 0,
+      remainingToCommit: f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0)),
       manualRemainingOverride: f?.manualRemainingOverride ?? false,
       note: '',
     });
@@ -146,14 +152,14 @@ export function FinancialModule({
   const [ratesModalOpen, setRatesModalOpen] = useState(false);
   const selectableCurrencies = CURRENCIES.filter((c) => c !== baseCurrency);
   const [rateCurrency, setRateCurrency] = useState<string>(selectableCurrencies[0] ?? 'USD');
-  const [rateValue, setRateValue] = useState('');
+  const [rateValue, setRateValue] = useState<number>(1);
 
   useEffect(() => {
     const found = snapshot.exchangeRates.find(
       (r) => r.currency.toUpperCase() === rateCurrency.toUpperCase(),
     );
     if (found) {
-      setRateValue(String(found.rateToBase));
+      setRateValue(found.rateToBase);
     }
   }, [rateCurrency, snapshot.exchangeRates]);
 
@@ -420,28 +426,43 @@ export function FinancialModule({
       )}
 
       {/* Consolidação Geral na Moeda Base */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
         {[
           [tr('Budget Total', 'Total Budget'), portfolioTotals.budget, 'text-[#0F2942] dark:text-white'],
           ['YTD (Booked)', portfolioTotals.ytd, 'text-slate-700 dark:text-slate-200'],
           ['Committed', portfolioTotals.committed, 'text-sky-700 dark:text-sky-400'],
           ['Remaining to Commit', portfolioTotals.remaining, 'text-slate-700 dark:text-slate-200'],
           [tr('Forecast Total', 'Total Forecast'), portfolioTotals.forecast, 'text-[#0F2942] dark:text-white'],
-          [
-            tr('Desvio Esperado', 'Expected Variance'),
-            portfolioTotals.deviation,
-            portfolioTotals.deviation > 0 ? 'text-red-600' : 'text-emerald-600',
-          ],
         ].map(([label, val, cls]) => (
-          <div key={String(label)} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <div className="text-[11px] font-medium text-slate-500">
+          <div
+            key={String(label)}
+            className="min-w-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-2"
+          >
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
               {label} ({baseCurrency})
             </div>
-            <div className={`text-base font-bold font-mono tabular-figures mt-1.5 ${cls}`}>
-              {formatCurrency(Number(val), baseCurrency, lang)}
+            <div
+              className={`text-[clamp(1.125rem,1.45vw,1.375rem)] leading-tight font-bold font-mono tabular-nums whitespace-nowrap tracking-tight ${cls}`}
+            >
+              {formatCurrency(Number(val), baseCurrency, lang, 0)}
             </div>
           </div>
         ))}
+        {(() => {
+          const dev = formatExpectedDeviation(portfolioTotals.deviation, baseCurrency, lang, 0);
+          return (
+            <div className="min-w-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-2">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
+                {tr('Desvio Esperado', 'Expected Variance')} ({baseCurrency})
+              </div>
+              <div
+                className={`text-[clamp(1.125rem,1.45vw,1.375rem)] leading-tight font-bold font-mono tabular-nums whitespace-nowrap tracking-tight ${dev.colorClass}`}
+              >
+                {dev.text}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Filtros & Alternador de Consolidação */}
@@ -492,12 +513,12 @@ export function FinancialModule({
                 <tr>
                   <th className="text-left px-4 py-3 font-semibold">{tr('Projeto', 'Project')}</th>
                   <th className="text-left px-4 py-3 font-semibold">{tr('Moeda', 'Currency')}</th>
-                  <th className="text-right px-4 py-3 font-semibold">Budget</th>
-                  <th className="text-right px-4 py-3 font-semibold">YTD (Booked)</th>
-                  <th className="text-right px-4 py-3 font-semibold">Committed</th>
-                  <th className="text-right px-4 py-3 font-semibold">Remaining</th>
-                  <th className="text-right px-4 py-3 font-semibold">Forecast</th>
-                  <th className="text-right px-4 py-3 font-semibold">{tr('Desvio Esperado', 'Expected Variance')}</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Budget</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">YTD (Booked)</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Committed</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Remaining</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Forecast</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">{tr('Desvio Esperado', 'Expected Variance')}</th>
                   {isAdmin && <th className="text-right px-4 py-3 font-semibold">{tr('Editar', 'Edit')}</th>}
                 </tr>
               </thead>
@@ -511,20 +532,21 @@ export function FinancialModule({
                   const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
                   const forecast = f?.forecast ?? committed + remaining;
                   const deviation = f?.expectedDeviation ?? forecast - budget;
+                  const devFmt = formatExpectedDeviation(deviation, curr, lang, 0);
                   return (
                     <tr key={p.id}>
                       <td className="px-4 py-3">
                         <div className="font-semibold">{p.code} · {p.name}</div>
                         <div className="text-[11px] text-slate-500">{unitMap.get(p.unitId)?.name ?? '—'}</div>
                       </td>
-                      <td className="px-4 py-3 font-mono">{curr}</td>
-                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(budget, curr, lang)}</td>
-                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(ytd, curr, lang)}</td>
-                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(committed, curr, lang)}</td>
-                      <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(remaining, curr, lang)}</td>
-                      <td className="px-4 py-3 text-right tabular-figures font-bold">{formatCurrency(forecast, curr, lang)}</td>
-                      <td className={`px-4 py-3 text-right tabular-figures font-bold ${deviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                        {formatCurrency(deviation, curr, lang)}
+                      <td className="px-4 py-3 font-mono whitespace-nowrap">{curr}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(budget, curr, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(ytd, curr, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(committed, curr, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(remaining, curr, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">{formatCurrency(forecast, curr, lang, 0)}</td>
+                      <td className={`px-4 py-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${devFmt.colorClass}`}>
+                        {devFmt.text}
                       </td>
                       {isAdmin && (
                         <td className="px-4 py-3 text-right">
@@ -550,28 +572,31 @@ export function FinancialModule({
                   <th className="text-left px-4 py-3 font-semibold">
                     {viewMode === 'unit' ? tr('Unidade', 'Unit') : tr('Programa', 'Program')} ({baseCurrency})
                   </th>
-                  <th className="text-right px-4 py-3 font-semibold">Budget</th>
-                  <th className="text-right px-4 py-3 font-semibold">YTD (Booked)</th>
-                  <th className="text-right px-4 py-3 font-semibold">Committed</th>
-                  <th className="text-right px-4 py-3 font-semibold">Remaining</th>
-                  <th className="text-right px-4 py-3 font-semibold">Forecast</th>
-                  <th className="text-right px-4 py-3 font-semibold">{tr('Desvio', 'Variance')}</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Budget</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">YTD (Booked)</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Committed</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Remaining</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">Forecast</th>
+                  <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">{tr('Desvio', 'Variance')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {(viewMode === 'unit' ? unitGroups : programGroups).map((g) => (
-                  <tr key={g.label}>
-                    <td className="px-4 py-3 font-semibold">{g.label}</td>
-                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.budget, baseCurrency, lang)}</td>
-                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.ytd, baseCurrency, lang)}</td>
-                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.committed, baseCurrency, lang)}</td>
-                    <td className="px-4 py-3 text-right tabular-figures">{formatCurrency(g.remaining, baseCurrency, lang)}</td>
-                    <td className="px-4 py-3 text-right tabular-figures font-bold">{formatCurrency(g.forecast, baseCurrency, lang)}</td>
-                    <td className={`px-4 py-3 text-right tabular-figures font-bold ${g.deviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                      {formatCurrency(g.deviation, baseCurrency, lang)}
-                    </td>
-                  </tr>
-                ))}
+                {(viewMode === 'unit' ? unitGroups : programGroups).map((g) => {
+                  const devFmt = formatExpectedDeviation(g.deviation, baseCurrency, lang, 0);
+                  return (
+                    <tr key={g.label}>
+                      <td className="px-4 py-3 font-semibold">{g.label}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(g.budget, baseCurrency, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(g.ytd, baseCurrency, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(g.committed, baseCurrency, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(g.remaining, baseCurrency, lang, 0)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">{formatCurrency(g.forecast, baseCurrency, lang, 0)}</td>
+                      <td className={`px-4 py-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${devFmt.colorClass}`}>
+                        {devFmt.text}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -592,24 +617,25 @@ export function FinancialModule({
                 <th className="text-left px-4 py-2.5">{tr('Data/Hora', 'Date/Time')}</th>
                 <th className="text-left px-4 py-2.5">{tr('Projeto', 'Project')}</th>
                 <th className="text-left px-4 py-2.5">{tr('Origem', 'Source')}</th>
-                <th className="text-right px-4 py-2.5">Budget</th>
-                <th className="text-right px-4 py-2.5">Forecast</th>
-                <th className="text-right px-4 py-2.5">{tr('Desvio', 'Variance')}</th>
+                <th className="text-right px-4 py-2.5 whitespace-nowrap">Budget</th>
+                <th className="text-right px-4 py-2.5 whitespace-nowrap">Forecast</th>
+                <th className="text-right px-4 py-2.5 whitespace-nowrap">{tr('Desvio', 'Variance')}</th>
                 <th className="text-left px-4 py-2.5">{tr('Responsável / Nota', 'Owner / Note')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {snapshot.financialHistory.slice(0, 30).map((fh) => {
                 const prj = snapshot.projects.find((x) => x.id === fh.projectId);
+                const devFmt = formatExpectedDeviation(fh.expectedDeviation, fh.currency, lang, 0);
                 return (
                   <tr key={fh.id}>
-                    <td className="px-4 py-2 tabular-figures whitespace-nowrap">{formatDateTimeBR(fh.createdAt, lang)}</td>
-                    <td className="px-4 py-2 font-mono">{prj?.code ?? '—'}</td>
+                    <td className="px-4 py-2 tabular-nums whitespace-nowrap">{formatDateTimeBR(fh.createdAt, lang)}</td>
+                    <td className="px-4 py-2 font-mono whitespace-nowrap">{prj?.code ?? '—'}</td>
                     <td className="px-4 py-2">{trEnum(fh.source)}</td>
-                    <td className="px-4 py-2 text-right tabular-figures">{formatCurrency(fh.budget, fh.currency, lang)}</td>
-                    <td className="px-4 py-2 text-right tabular-figures font-semibold">{formatCurrency(fh.forecast, fh.currency, lang)}</td>
-                    <td className={`px-4 py-2 text-right tabular-figures ${fh.expectedDeviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                      {formatCurrency(fh.expectedDeviation, fh.currency, lang)}
+                    <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(fh.budget, fh.currency, lang, 0)}</td>
+                    <td className="px-4 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap">{formatCurrency(fh.forecast, fh.currency, lang, 0)}</td>
+                    <td className={`px-4 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${devFmt.colorClass}`}>
+                      {devFmt.text}
                     </td>
                     <td className="px-4 py-2 text-slate-500">
                       {fh.changedByName} · {fh.note}
@@ -657,31 +683,25 @@ export function FinancialModule({
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">{tr('Budget (Orçamento)', 'Budget')}</label>
-              <input
-                type="number"
-                step="any"
+              <DecimalInput
                 value={finForm.budget}
-                onChange={(e) => setFinForm({ ...finForm, budget: e.target.value })}
+                onChange={(val) => setFinForm({ ...finForm, budget: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">YTD (Booked)</label>
-              <input
-                type="number"
-                step="any"
+              <DecimalInput
                 value={finForm.ytdBooked}
-                onChange={(e) => setFinForm({ ...finForm, ytdBooked: e.target.value })}
+                onChange={(val) => setFinForm({ ...finForm, ytdBooked: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">Committed</label>
-              <input
-                type="number"
-                step="any"
+              <DecimalInput
                 value={finForm.committed}
-                onChange={(e) => setFinForm({ ...finForm, committed: e.target.value })}
+                onChange={(val) => setFinForm({ ...finForm, committed: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>
@@ -700,11 +720,9 @@ export function FinancialModule({
               )}
             </label>
             {finForm.manualRemainingOverride && (
-              <input
-                type="number"
-                step="any"
+              <DecimalInput
                 value={finForm.remainingToCommit}
-                onChange={(e) => setFinForm({ ...finForm, remainingToCommit: e.target.value })}
+                onChange={(val) => setFinForm({ ...finForm, remainingToCommit: val })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             )}
@@ -719,9 +737,10 @@ export function FinancialModule({
               </div>
               <div>
                 <span className="text-slate-500">{tr('Desvio Esperado:', 'Expected Variance:')}</span>{' '}
-                <strong className={`font-mono ${previewCalc.expectedDeviation > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                  {formatCurrency(previewCalc.expectedDeviation, finForm.currency, lang)}
-                </strong>
+                {(() => {
+                  const dev = formatExpectedDeviation(previewCalc.expectedDeviation, finForm.currency, lang);
+                  return <strong className={`font-mono ${dev.colorClass}`}>{dev.text}</strong>;
+                })()}
               </div>
             </div>
           </div>
@@ -794,13 +813,12 @@ export function FinancialModule({
               <label className="block text-xs font-medium mb-1">
                 {tr(`Taxa para ${baseCurrency}`, `Rate to ${baseCurrency}`)}
               </label>
-              <input
-                type="number"
-                step="0.0001"
-                min="0.0001"
+              <DecimalInput
+                decimals={4}
                 required
                 value={rateValue}
-                onChange={(e) => setRateValue(e.target.value)}
+                onChange={(val) => setRateValue(val)}
+                placeholder="1,0000"
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
               />
             </div>

@@ -17,21 +17,28 @@ import {
   HistoryAuditModule,
   ReportsModule,
 } from './components/modules/ReportsHistoryAdminModules';
+import { PlatformAdminModule } from './components/modules/PlatformAdminModule';
 import { WeeklyReportModule } from './components/modules/WeeklyReportModule';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { ToastContainer, type ToastMessage } from './components/ui/ToastAndModal';
 import { auth, firebaseInitError, testConnection } from './lib/firebase';
+import { getCurrentIsoWeekKey } from './lib/formatters';
 import { LanguageProvider, useLanguage } from './lib/i18n';
 import {
   formatReadableFirebaseError,
+  loadPlatformConsoleSnapshot,
   loadPortfolioSnapshotFromFirestore,
+  markOrgNotificationReadInFirestore,
   resolveUserSession,
   signOutFirebase,
+  switchActiveOrganization,
+  type MembershipSummary,
 } from './lib/ppmService';
 import type {
   AppEnvironment,
   DashboardFilters,
   Organization,
+  PendingAccessResolution,
   PortfolioSnapshot,
   UserAccount,
   UserRole,
@@ -42,10 +49,35 @@ function AppContent() {
   const [env, setEnv] = useState<AppEnvironment>('TEST');
   const [booting, setBooting] = useState(true);
   const [serviceError, setServiceError] = useState<string | null>(firebaseInitError);
+  const [resetOobCode, setResetOobCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const modeParam = params.get('mode');
+    const codeParam = params.get('oobCode');
+    return modeParam === 'resetPassword' && codeParam ? codeParam : null;
+  });
+
+  const clearResetOobCode = useCallback(() => {
+    setResetOobCode(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('mode');
+      url.searchParams.delete('oobCode');
+      url.searchParams.delete('apiKey');
+      url.searchParams.delete('lang');
+      window.history.replaceState({}, '', url.pathname + (url.search ? url.search : '') + url.hash);
+    }
+  }, []);
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [needsVerification, setNeedsVerification] = useState(false);
   const [needsOrg, setNeedsOrg] = useState(false);
+  const [accessStatus, setAccessStatus] = useState<'pending_approval' | 'rejected' | 'suspended' | null>(null);
+  const [pendingResolution, setPendingResolution] = useState<PendingAccessResolution | null>(null);
+
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
+  const [pendingPlatformCount, setPendingPlatformCount] = useState(0);
+  const [availableOrgs, setAvailableOrgs] = useState<MembershipSummary[]>([]);
 
   const [user, setUser] = useState<UserAccount | null>(null);
   const [sandboxRoleOverride, setSandboxRoleOverride] = useState<UserRole | null>(null);
@@ -88,9 +120,10 @@ function AppContent() {
       const data = await loadPortfolioSnapshotFromFirestore(orgId, account.role, account.id);
       setSnapshot(data);
       setOrganization(data.organization);
+      const fallbackWeek = data.organization.currentPeriod || getCurrentIsoWeekKey(data.organization.timezone);
       setFilters((prev) => ({
         ...prev,
-        referencePeriod: prev.referencePeriod || data.organization.currentPeriod,
+        referencePeriod: prev.referencePeriod || fallbackWeek,
       }));
       return data;
     },
@@ -126,16 +159,55 @@ function AppContent() {
         const session = await resolveUserSession(fbUser, targetEnv, opts?.orgCodeHint);
         setNeedsVerification(session.status === 'needs_verification');
         setNeedsOrg(session.status === 'needs_org');
+        setIsPlatformAdmin(session.isPlatformAdmin);
+        setAvailableOrgs(session.availableOrgs || []);
 
-        if (session.status === 'authenticated' && session.user && session.organization) {
+        if (session.isPlatformAdmin) {
+          try {
+            const pSnap = await loadPlatformConsoleSnapshot();
+            const pCount =
+              pSnap.orgRequests.filter((r) => r.status === 'PENDING').length +
+              pSnap.accessRequests.filter((r) => r.status === 'PENDING').length;
+            setPendingPlatformCount(pCount);
+          } catch {
+            setPendingPlatformCount(0);
+          }
+        } else {
+          setPendingPlatformCount(0);
+        }
+
+        if (session.status === 'platform_only') {
+          setAccessStatus(null);
+          setPendingResolution(null);
+          setUser(null);
+          setOrganization(null);
+          setSnapshot(null);
+          setShowOnboarding(false);
+          setActiveModule('platform');
+        } else if (
+          session.status === 'pending_approval' ||
+          session.status === 'rejected' ||
+          session.status === 'suspended'
+        ) {
+          setAccessStatus(session.status);
+          setPendingResolution(session.pendingResolution ?? null);
+          setUser(null);
+          setOrganization(null);
+          setSnapshot(null);
+          setShowOnboarding(false);
+        } else if (session.status === 'authenticated' && session.user && session.organization) {
+          setAccessStatus(null);
+          setPendingResolution(null);
           setEnv(session.env);
           setUser(session.user);
           setOrganization(session.organization);
           setShowOnboarding(
             session.user.role === 'ADMINISTRATIVO' && !session.organization.onboardingCompleted,
           );
+          const fallbackWeek =
+            session.organization.currentPeriod || getCurrentIsoWeekKey(session.organization.timezone);
           setFilters((prev) => ({
-            referencePeriod: prev.referencePeriod || session.organization!.currentPeriod,
+            referencePeriod: prev.referencePeriod || fallbackWeek,
             unitId: prev.unitId || 'ALL',
             programId: prev.programId || 'ALL',
             projectId: prev.projectId || 'ALL',
@@ -144,6 +216,8 @@ function AppContent() {
           }));
           await loadPortfolio(session.organization.id, session.user);
         } else {
+          setAccessStatus(null);
+          setPendingResolution(null);
           setUser(null);
           setOrganization(null);
           setSnapshot(null);
@@ -211,6 +285,27 @@ function AppContent() {
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const effectiveRoleForGuard: UserRole | null =
+    user ? (env === 'TEST' && sandboxRoleOverride ? sandboxRoleOverride : user.role) : null;
+
+  useEffect(() => {
+    if (isPlatformAdmin && (!user || !organization)) {
+      if (activeModule !== 'platform') setActiveModule('platform');
+      return;
+    }
+    if (!effectiveRoleForGuard) return;
+    if (activeModule === 'history' && effectiveRoleForGuard === 'VISUALIZADOR') {
+      setActiveModule('dashboard');
+      notify('error', tr('O perfil Visualizador não possui acesso ao módulo Histórico.', 'Viewer role cannot access History module.'));
+    } else if (activeModule === 'admin' && effectiveRoleForGuard !== 'ADMINISTRATIVO') {
+      setActiveModule('dashboard');
+      notify('error', tr('Acesso restrito a administradores da organização.', 'Restricted to organization administrators.'));
+    } else if (activeModule === 'platform' && !isPlatformAdmin) {
+      setActiveModule('dashboard');
+      notify('error', tr('Acesso restrito ao Administrador da Plataforma.', 'Restricted to Platform Administrator.'));
+    }
+  }, [activeModule, effectiveRoleForGuard, isPlatformAdmin, notify, organization, tr, user]);
+
   const handleRetryConnection = async () => {
     setBooting(true);
     const ok = await checkFirebaseConnectivity();
@@ -243,11 +338,17 @@ function AppContent() {
     setShowOnboarding(false);
     setNeedsOrg(false);
     setNeedsVerification(false);
+    setAccessStatus(null);
+    setPendingResolution(null);
+    setIsPlatformAdmin(false);
+    setAvailableOrgs([]);
+    setActiveModule('dashboard');
   };
 
   const resetFilters = () => {
     setFilters({
-      referencePeriod: organization?.currentPeriod ?? '',
+      referencePeriod:
+        organization?.currentPeriod || getCurrentIsoWeekKey(organization?.timezone),
       unitId: 'ALL',
       programId: 'ALL',
       projectId: 'ALL',
@@ -285,7 +386,44 @@ function AppContent() {
     );
   }
 
-  if (!user || !organization || !snapshot || needsVerification || needsOrg) {
+  // Modo exclusivo Console da Plataforma (Platform Admin sem vínculo obrigatório com tenant)
+  if (isPlatformAdmin && firebaseUser && (!user || !organization || !snapshot)) {
+    return (
+      <>
+        <AppShell
+          activeModule="platform"
+          onSelectModule={setActiveModule}
+          user={null}
+          organization={null}
+          env={env}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          onLogout={handleLogout}
+          isPlatformAdmin
+          platformOnlyMode
+          platformAdminName={firebaseUser.displayName || 'Administrador da Plataforma'}
+          platformAdminEmail={firebaseUser.email || ''}
+          pendingPlatformCount={pendingPlatformCount}
+        >
+          <PlatformAdminModule
+            actor={{
+              uid: firebaseUser.uid,
+              name: firebaseUser.displayName || firebaseUser.email || 'Administrador da Plataforma',
+              email: firebaseUser.email || '',
+            }}
+            onRefreshSession={async () => {
+              await syncFirebaseSession(auth?.currentUser ?? firebaseUser);
+            }}
+            onNotify={notify}
+            onPendingCountChange={setPendingPlatformCount}
+          />
+        </AppShell>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (resetOobCode || !user || !organization || !snapshot || needsVerification || needsOrg || accessStatus) {
     return (
       <>
         <AuthScreen
@@ -294,6 +432,10 @@ function AppContent() {
           firebaseUser={firebaseUser}
           needsVerification={needsVerification}
           needsOrg={needsOrg}
+          accessStatus={accessStatus}
+          pendingResolution={pendingResolution}
+          resetOobCode={resetOobCode}
+          onClearResetOobCode={clearResetOobCode}
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
           serviceError={serviceError}
@@ -312,6 +454,25 @@ function AppContent() {
 
   const refreshActivePortfolio = async () => {
     await loadPortfolio(organization.id, user);
+  };
+
+  const pendingAccessCount = (snapshot.accessRequests ?? []).filter((r) => r.status === 'PENDING').length;
+
+  const handleSelectModule = (m: NavModule) => {
+    if (m === 'history' && effectiveUser.role === 'VISUALIZADOR') {
+      notify('error', tr('O perfil Visualizador não possui acesso ao módulo Histórico.', 'Viewer role cannot access History module.'));
+      return;
+    }
+    if (m === 'admin' && effectiveUser.role !== 'ADMINISTRATIVO') {
+      notify('error', tr('Acesso restrito a administradores da organização.', 'Restricted to organization administrators.'));
+      return;
+    }
+    if (m === 'platform' && !isPlatformAdmin) {
+      notify('error', tr('Acesso restrito ao Administrador da Plataforma.', 'Restricted to Platform Administrator.'));
+      return;
+    }
+    setActiveModule(m);
+    if (m !== 'projects') setSelectedProjectId(null);
   };
 
   if (showOnboarding && effectiveUser.role === 'ADMINISTRATIVO') {
@@ -337,16 +498,29 @@ function AppContent() {
     <>
       <AppShell
         activeModule={activeModule}
-        onSelectModule={(m) => {
-          setActiveModule(m);
-          if (m !== 'projects') setSelectedProjectId(null);
-        }}
+        onSelectModule={handleSelectModule}
         user={effectiveUser}
         organization={organization}
         env={env}
         darkMode={darkMode}
         onToggleDark={() => setDarkMode((d) => !d)}
         onLogout={handleLogout}
+        isPlatformAdmin={isPlatformAdmin}
+        platformAdminName={firebaseUser?.displayName || effectiveUser.name}
+        platformAdminEmail={firebaseUser?.email || effectiveUser.email}
+        pendingAccessCount={effectiveUser.role === 'ADMINISTRATIVO' ? pendingAccessCount : 0}
+        pendingPlatformCount={pendingPlatformCount}
+        notifications={snapshot.notifications ?? []}
+        onMarkNotificationRead={async (notifId) => {
+          await markOrgNotificationReadInFirestore(organization.id, notifId);
+          await refreshActivePortfolio();
+        }}
+        availableOrgs={availableOrgs}
+        onSwitchOrg={async (orgId, targetEnv) => {
+          if (!firebaseUser) return;
+          await switchActiveOrganization(firebaseUser.uid, orgId, targetEnv);
+          await syncFirebaseSession(firebaseUser, { envOverride: targetEnv, sandboxRoleOverride: null });
+        }}
       >
         {activeModule === 'dashboard' && (
           <ExecutiveDashboard
@@ -441,7 +615,9 @@ function AppContent() {
           />
         )}
 
-        {activeModule === 'history' && <HistoryAuditModule snapshot={snapshot} />}
+        {activeModule === 'history' && effectiveUser.role !== 'VISUALIZADOR' && (
+          <HistoryAuditModule snapshot={snapshot} user={effectiveUser} />
+        )}
 
         {activeModule === 'admin' && effectiveUser.role === 'ADMINISTRATIVO' && (
           <AdministrationModule
@@ -451,6 +627,21 @@ function AppContent() {
             onOpenWizard={() => setShowOnboarding(true)}
             onRefresh={refreshActivePortfolio}
             onNotify={notify}
+          />
+        )}
+
+        {activeModule === 'platform' && isPlatformAdmin && firebaseUser && (
+          <PlatformAdminModule
+            actor={{
+              uid: firebaseUser.uid,
+              name: firebaseUser.displayName || effectiveUser.name,
+              email: firebaseUser.email || effectiveUser.email,
+            }}
+            onRefreshSession={async () => {
+              await syncFirebaseSession(auth?.currentUser ?? firebaseUser);
+            }}
+            onNotify={notify}
+            onPendingCountChange={setPendingPlatformCount}
           />
         )}
       </AppShell>
