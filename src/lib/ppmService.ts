@@ -19,6 +19,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -26,6 +27,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import {
@@ -283,6 +285,96 @@ export interface SessionResolution {
   availableOrgs: MembershipSummary[];
   isPlatformAdmin: boolean;
   pendingResolution?: PendingAccessResolution;
+  autoSubmittedRequest?: {
+    kind: 'access_request' | 'org_registration';
+    orgCode: string;
+    orgName: string;
+  } | null;
+}
+
+type PendingRegistrationDraft =
+  | {
+      kind: 'access_request';
+      orgCode: string;
+      orgName?: string;
+      requesterName: string;
+      requesterEmail: string;
+      requesterNote: string;
+      env: AppEnvironment;
+      createdAtIso: string;
+    }
+  | {
+      kind: 'org_registration';
+      orgCode: string;
+      orgName: string;
+      taxId: string;
+      segment: string;
+      baseCurrency: string;
+      timezone: string;
+      adminName: string;
+      adminEmail: string;
+      env: AppEnvironment;
+      createdAtIso: string;
+    };
+
+function draftStorageKey(uid: string): string {
+  return `activepmo_pending_reg_draft_${uid}`;
+}
+
+function savePendingRegistrationDraft(uid: string, draft: PendingRegistrationDraft): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(draftStorageKey(uid), JSON.stringify(draft));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+function readPendingRegistrationDraft(uid: string): PendingRegistrationDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(draftStorageKey(uid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingRegistrationDraft;
+    if (!parsed || typeof parsed !== 'object' || !parsed.kind) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingRegistrationDraft(uid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(draftStorageKey(uid));
+  } catch {
+    // ignore
+  }
+}
+
+async function ensureOrgDirectoryEntryForOrg(org: Organization, fallbackOwnerUid?: string): Promise<void> {
+  if (!org.id || !org.code) return;
+  const orgEnv: AppEnvironment = org.env === 'TEST' ? 'TEST' : 'OFFICIAL';
+  const dirKey = orgCodeDirKey(orgEnv, org.code);
+  const dirRef = doc(db, 'orgDirectory', dirKey);
+  try {
+    const existingDir = await getDoc(dirRef);
+    if (!existingDir.exists()) {
+      await setDoc(dirRef, {
+        organizationId: org.id,
+        code: org.code.trim().toUpperCase(),
+        name: (org.name || org.code).trim().slice(0, 160),
+        env: orgEnv,
+        ownerUid: (org.ownerUid || fallbackOwnerUid || '').trim() || org.id,
+        status: org.status || 'ACTIVE',
+        statusReason: org.suspensionReason || org.rejectionReason || '',
+        taxId: normalizeTaxIdDigits(org.taxId || ''),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Best-effort index backfill: non-fatal if another admin or rule guards it
+  }
 }
 
 const BOOTSTRAP_PLATFORM_ADMIN_EMAIL = 'jdsd38@gmail.com';
@@ -358,23 +450,21 @@ async function fetchUserRequests(uid: string): Promise<{
   orgRequests: OrgApprovalRequest[];
   accessRequests: AccessRequest[];
 }> {
-  let orgRequests: OrgApprovalRequest[] = [];
-  let accessRequests: AccessRequest[] = [];
   try {
     const [oSnap, aSnap] = await Promise.all([
-      getDocs(query(collection(db, 'orgRequests'), where('requesterUid', '==', uid), limit(20))),
-      getDocs(query(collection(db, 'accessRequests'), where('requesterUid', '==', uid), limit(20))),
+      getDocs(query(collection(db, 'orgRequests'), where('requesterUid', '==', uid), limit(25))),
+      getDocs(query(collection(db, 'accessRequests'), where('requesterUid', '==', uid), limit(25))),
     ]);
-    orgRequests = oSnap.docs
+    const orgRequests = oSnap.docs
       .map((d) => mapOrgRequestRow(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    accessRequests = aSnap.docs
+    const accessRequests = aSnap.docs
       .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return { orgRequests, accessRequests };
   } catch (err) {
-    console.warn('[ActivePMO Request Lookup Notice]', err);
+    handleFirestoreError(err, OperationType.LIST, 'accessRequests');
   }
-  return { orgRequests, accessRequests };
 }
 
 async function claimPendingInvitesForUser(firebaseUser: FirebaseUser): Promise<void> {
@@ -474,6 +564,61 @@ export async function resolveUserSession(
   const isPlatformAdmin = await checkIsPlatformAdmin(firebaseUser);
   await claimPendingInvitesForUser(firebaseUser);
 
+  let autoSubmittedRequest: SessionResolution['autoSubmittedRequest'] = null;
+  const savedDraft = readPendingRegistrationDraft(firebaseUser.uid);
+  if (savedDraft) {
+    try {
+      if (savedDraft.kind === 'access_request') {
+        const res = await submitAccessRequestToExistingOrgInFirestore({
+          orgCode: savedDraft.orgCode,
+          requesterName: savedDraft.requesterName,
+          requesterEmail: savedDraft.requesterEmail,
+          requesterNote: savedDraft.requesterNote,
+          authMethod: 'email',
+          env: savedDraft.env,
+          existingUser: firebaseUser,
+        });
+        if (!res.needsVerification) {
+          autoSubmittedRequest = {
+            kind: 'access_request',
+            orgCode: savedDraft.orgCode,
+            orgName: res.orgName || savedDraft.orgName || savedDraft.orgCode,
+          };
+          clearPendingRegistrationDraft(firebaseUser.uid);
+        }
+      } else if (savedDraft.kind === 'org_registration') {
+        const res = await registerOrganizationInFirebase({
+          orgCode: savedDraft.orgCode,
+          orgName: savedDraft.orgName,
+          taxId: savedDraft.taxId,
+          segment: savedDraft.segment,
+          baseCurrency: savedDraft.baseCurrency,
+          timezone: savedDraft.timezone,
+          adminName: savedDraft.adminName,
+          adminEmail: savedDraft.adminEmail,
+          authMethod: 'email',
+          env: savedDraft.env,
+          existingUser: firebaseUser,
+        });
+        if (!res.needsVerification) {
+          autoSubmittedRequest = {
+            kind: 'org_registration',
+            orgCode: savedDraft.orgCode,
+            orgName: savedDraft.orgName,
+          };
+          clearPendingRegistrationDraft(firebaseUser.uid);
+        }
+      }
+    } catch (draftErr) {
+      // Clear draft so duplicate/validation errors don't trap subsequent logins; propagate real unexpected errors
+      clearPendingRegistrationDraft(firebaseUser.uid);
+      const errMsg = draftErr instanceof Error ? draftErr.message : '';
+      if (!errMsg.includes('já possui') && !errMsg.includes('vínculo ativo')) {
+        throw draftErr;
+      }
+    }
+  }
+
   const membershipsPath = `userMemberships/${firebaseUser.uid}/orgs`;
   let allMemberships: MembershipSummary[] = [];
   try {
@@ -546,6 +691,7 @@ export async function resolveUserSession(
         orgOwnerUid: null,
         availableOrgs: [],
         isPlatformAdmin: false,
+        autoSubmittedRequest,
         pendingResolution: {
           status: 'PENDING',
           orgName: pendingOrgReq?.orgName || pendingAccReq?.orgName,
@@ -912,16 +1058,6 @@ export async function registerOrganizationInFirebase(params: {
     firebaseUser = cred.user;
   }
 
-  if (!firebaseUser.emailVerified) {
-    await sendEmailVerification(firebaseUser);
-    return {
-      user: firebaseUser,
-      organizationId: '',
-      needsVerification: true,
-      pendingApproval: false,
-    };
-  }
-
   // Verifica política global da plataforma (quando configurada)
   try {
     const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
@@ -947,6 +1083,29 @@ export async function registerOrganizationInFirebase(params: {
     if (existingTax.exists()) {
       throw new Error(`O CNPJ/Identificação fiscal informado já está cadastrado no ambiente ${params.env}.`);
     }
+  }
+
+  if (!firebaseUser.emailVerified) {
+    savePendingRegistrationDraft(firebaseUser.uid, {
+      kind: 'org_registration',
+      orgCode: cleanCode,
+      orgName: cleanOrgName,
+      taxId: cleanTaxId,
+      segment: (params.segment || '').trim(),
+      baseCurrency: (params.baseCurrency || 'BRL').toUpperCase(),
+      timezone: params.timezone || DEFAULT_TIMEZONE,
+      adminName: params.adminName.trim(),
+      adminEmail: (firebaseUser.email || params.adminEmail).trim().toLowerCase(),
+      env: params.env,
+      createdAtIso: new Date().toISOString(),
+    });
+    await sendEmailVerification(firebaseUser);
+    return {
+      user: firebaseUser,
+      organizationId: '',
+      needsVerification: true,
+      pendingApproval: false,
+    };
   }
 
   const orgId = makeId('org');
@@ -1234,12 +1393,28 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
 }): Promise<{
   user: FirebaseUser;
   organizationId: string;
+  orgName: string;
+  env: AppEnvironment;
   needsVerification: boolean;
   pendingApproval: boolean;
 }> {
   const cleanCode = params.orgCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
   if (cleanCode.length < 2) {
-    throw new Error('Informe um código de organização válido.');
+    throw new Error('Informe um código de organização válido (mínimo 2 caracteres).');
+  }
+
+  const cleanRequesterName = params.requesterName.trim();
+  const cleanRequesterEmail = params.requesterEmail.trim().toLowerCase();
+  const cleanRequesterNote = (params.requesterNote || '').trim();
+
+  if (cleanRequesterName.length < 2) {
+    throw new Error('Informe seu nome completo.');
+  }
+  if (!cleanRequesterEmail.includes('@') || cleanRequesterEmail.length < 5) {
+    throw new Error('Informe um e-mail corporativo válido.');
+  }
+  if (cleanRequesterNote.length < 3) {
+    throw new Error('Informe uma justificativa com pelo menos 3 caracteres.');
   }
 
   let firebaseUser = params.existingUser ?? auth.currentUser;
@@ -1249,21 +1424,11 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
     }
     const cred = await createUserWithEmailAndPassword(
       auth,
-      params.requesterEmail.trim().toLowerCase(),
+      cleanRequesterEmail,
       params.password,
     );
-    await updateProfile(cred.user, { displayName: params.requesterName.trim() });
+    await updateProfile(cred.user, { displayName: cleanRequesterName });
     firebaseUser = cred.user;
-  }
-
-  if (!firebaseUser.emailVerified) {
-    await sendEmailVerification(firebaseUser);
-    return {
-      user: firebaseUser,
-      organizationId: '',
-      needsVerification: true,
-      pendingApproval: false,
-    };
   }
 
   try {
@@ -1275,12 +1440,23 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
     if (err instanceof Error && err.message.includes('desabilitadas')) throw err;
   }
 
-  let dirSnap = await getDoc(doc(db, 'orgDirectory', orgCodeDirKey('OFFICIAL', cleanCode)));
-  if (!dirSnap.exists() && params.env === 'TEST') {
-    dirSnap = await getDoc(doc(db, 'orgDirectory', orgCodeDirKey('TEST', cleanCode)));
+  // Busca case-insensitive priorizando ambiente atual, com fallback para o outro ambiente
+  const preferredKey = orgCodeDirKey(params.env, cleanCode);
+  const alternateEnv: AppEnvironment = params.env === 'OFFICIAL' ? 'TEST' : 'OFFICIAL';
+  const alternateKey = orgCodeDirKey(alternateEnv, cleanCode);
+
+  let dirSnap;
+  try {
+    dirSnap = await getDoc(doc(db, 'orgDirectory', preferredKey));
+    if (!dirSnap.exists()) {
+      dirSnap = await getDoc(doc(db, 'orgDirectory', alternateKey));
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `orgDirectory/${preferredKey}`);
   }
-  if (!dirSnap.exists()) {
-    throw new Error(`Nenhuma organização encontrada com o código "${cleanCode}". Verifique com o administrador da organização.`);
+
+  if (!dirSnap || !dirSnap.exists()) {
+    throw new Error(`Nenhuma organização encontrada com o código "${cleanCode}". Confira o código com o administrador da organização.`);
   }
 
   const dirData = dirSnap.data();
@@ -1289,43 +1465,93 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
   const targetEnv = (dirData.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment;
   const targetStatus = String(dirData.status || 'ACTIVE');
 
+  if (!targetOrgId) {
+    throw new Error(`Registro de diretório inválido para o código "${cleanCode}". Contate o Administrador da Plataforma.`);
+  }
   if (targetStatus === 'REJECTED') {
     throw new Error(`A organização "${targetOrgName}" encontra-se rejeitada e não aceita novas solicitações.`);
   }
 
+  const requesterName = cleanRequesterName || firebaseUser.displayName || 'Solicitante';
+  const requesterEmail = (firebaseUser.email || cleanRequesterEmail).trim().toLowerCase();
+
+  // Se o usuário recém-cadastrado ainda precisa confirmar o e-mail no Firebase Auth,
+  // persistimos o rascunho da solicitação localmente para envio automático assim que verificar.
+  if (!firebaseUser.emailVerified) {
+    savePendingRegistrationDraft(firebaseUser.uid, {
+      kind: 'access_request',
+      orgCode: cleanCode,
+      orgName: targetOrgName,
+      requesterName,
+      requesterEmail,
+      requesterNote: cleanRequesterNote,
+      env: targetEnv,
+      createdAtIso: new Date().toISOString(),
+    });
+    await sendEmailVerification(firebaseUser);
+    return {
+      user: firebaseUser,
+      organizationId: targetOrgId,
+      orgName: targetOrgName,
+      env: targetEnv,
+      needsVerification: true,
+      pendingApproval: false,
+    };
+  }
+
+  // Verifica se já possui vínculo ativo nesta organização
+  try {
+    const existingMemberSnap = await getDoc(
+      doc(db, `userMemberships/${firebaseUser.uid}/orgs`, targetOrgId),
+    );
+    if (existingMemberSnap.exists() && existingMemberSnap.data().active !== false) {
+      throw new Error(`Você já possui vínculo ativo na organização "${targetOrgName}". Acesse usando "Entrar no Sistema".`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('vínculo ativo')) throw err;
+    handleFirestoreError(err, OperationType.GET, `userMemberships/${firebaseUser.uid}/orgs/${targetOrgId}`);
+  }
+
   // Evita duplicidade de solicitação pendente para o mesmo usuário/organização
-  const existingReqs = await getDocs(
-    query(collection(db, 'accessRequests'), where('requesterUid', '==', firebaseUser.uid), limit(25)),
-  );
-  const alreadyPending = existingReqs.docs.some((d) => {
-    const x = d.data();
-    return x.organizationId === targetOrgId && x.status === 'PENDING';
-  });
-  if (alreadyPending) {
-    throw new Error(`Você já possui uma solicitação de acesso pendente para "${targetOrgName}".`);
+  try {
+    const existingReqs = await getDocs(
+      query(collection(db, 'accessRequests'), where('requesterUid', '==', firebaseUser.uid), limit(25)),
+    );
+    const alreadyPending = existingReqs.docs.some((d) => {
+      const x = d.data();
+      return x.organizationId === targetOrgId && x.status === 'PENDING';
+    });
+    if (alreadyPending) {
+      throw new Error(`Você já possui uma solicitação de acesso pendente para "${targetOrgName}".`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('já possui')) throw err;
+    handleFirestoreError(err, OperationType.LIST, 'accessRequests');
   }
 
   const reqId = makeId('areq');
   const notifId = makeId('nf');
   const pNotifId = makeId('pnf');
   const pAudId = makeId('paud');
-  const requesterName = params.requesterName.trim() || firebaseUser.displayName || 'Solicitante';
-  const requesterEmail = (firebaseUser.email || params.requesterEmail).trim().toLowerCase();
-  const authMethod = params.authMethod || (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
+  const authMethod =
+    params.authMethod ||
+    (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
 
   try {
-    await setDoc(doc(db, 'accessRequests', reqId), {
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, 'accessRequests', reqId), {
       id: reqId,
       organizationId: targetOrgId,
-      orgCode: cleanCode,
-      orgName: targetOrgName,
+      orgCode: cleanCode.slice(0, 32),
+      orgName: targetOrgName.slice(0, 160),
       env: targetEnv,
       requestType: 'JOIN_EXISTING_ORG',
       requesterUid: firebaseUser.uid,
-      requesterName,
-      requesterEmail,
+      requesterName: requesterName.slice(0, 140),
+      requesterEmail: requesterEmail.slice(0, 160),
       authMethod,
-      requesterNote: (params.requesterNote || '').trim(),
+      requesterNote: cleanRequesterNote.slice(0, 1000),
       status: 'PENDING',
       assignedRole: null,
       canExport: true,
@@ -1339,50 +1565,53 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
       updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, `organizations/${targetOrgId}/notifications`, notifId), {
+    batch.set(doc(db, `organizations/${targetOrgId}/notifications`, notifId), {
       id: notifId,
       organizationId: targetOrgId,
       targetUid: null,
       targetRole: 'ADMINISTRATIVO',
       type: 'ACCESS_REQUEST_CREATED',
-      title: `Nova solicitação de acesso: ${requesterName}`,
-      message: `${requesterName} (${requesterEmail}) solicitou acesso à organização ${targetOrgName}.`,
+      title: `Nova solicitação de acesso: ${requesterName}`.slice(0, 200),
+      message: `${requesterName} (${requesterEmail}) solicitou acesso à organização ${targetOrgName} (${cleanCode}). Justificativa: ${cleanRequesterNote}`.slice(0, 2000),
       relatedId: reqId,
-      actorName: requesterName,
+      actorName: requesterName.slice(0, 140),
       read: false,
       readAt: null,
       createdAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'platformNotifications', pNotifId), {
+    batch.set(doc(db, 'platformNotifications', pNotifId), {
       id: pNotifId,
       type: 'ACCESS_REQUEST_CREATED',
-      title: `Solicitação de acesso (${cleanCode}): ${requesterName}`,
-      message: `${requesterName} (${requesterEmail}) solicitou ingresso em ${targetOrgName}.`,
+      title: `Solicitação de acesso (${cleanCode}): ${requesterName}`.slice(0, 200),
+      message: `${requesterName} (${requesterEmail}) solicitou ingresso em ${targetOrgName}.`.slice(0, 2000),
       organizationId: targetOrgId,
-      orgName: targetOrgName,
+      orgName: targetOrgName.slice(0, 160),
       relatedId: reqId,
-      actorName: requesterName,
+      actorName: requesterName.slice(0, 140),
       read: false,
       readAt: null,
       readByUid: null,
       createdAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'platformAuditLogs', pAudId), {
+    batch.set(doc(db, 'platformAuditLogs', pAudId), {
       id: pAudId,
       actorUid: firebaseUser.uid,
-      actorName: requesterName,
+      actorName: requesterName.slice(0, 140),
       actorRole: 'SOLICITANTE',
       organizationId: targetOrgId,
-      orgName: targetOrgName,
+      orgName: targetOrgName.slice(0, 160),
       actionType: 'ACCESS_REQUEST_CREATED',
       entityType: 'AccessRequest',
       entityId: reqId,
-      entityLabel: `${requesterName} → ${cleanCode}`,
-      details: `Solicitação de ingresso na organização ${targetOrgName} registrada.`,
+      entityLabel: `${requesterName} → ${cleanCode}`.slice(0, 240),
+      details: `Solicitação de ingresso na organização ${targetOrgName} (${cleanCode}) registrada no Firestore.`.slice(0, 2000),
       createdAt: serverTimestamp(),
     });
+
+    await batch.commit();
+    clearPendingRegistrationDraft(firebaseUser.uid);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `accessRequests/${reqId}`);
   }
@@ -1390,6 +1619,8 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
   return {
     user: firebaseUser,
     organizationId: targetOrgId,
+    orgName: targetOrgName,
+    env: targetEnv,
     needsVerification: false,
     pendingApproval: true,
   };
@@ -1451,6 +1682,17 @@ export async function ensureSandboxWorkspaceInFirestore(
       managingLogoUpdatedAt: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, 'orgDirectory', orgCodeDirKey('TEST', orgCode)), {
+      organizationId: orgId,
+      code: orgCode,
+      name: orgName,
+      env: 'TEST',
+      ownerUid: firebaseUser.uid,
+      status: 'ACTIVE',
+      taxId: '12345678000190',
+      createdAt: serverTimestamp(),
     });
 
     await setDoc(doc(db, `organizations/${orgId}/members`, firebaseUser.uid), {
@@ -1797,6 +2039,10 @@ export async function loadPortfolioSnapshotFromFirestore(
     safeGetCollection('generatedReports', 100),
   ]);
 
+  if (currentUserRole === 'ADMINISTRATIVO') {
+    void ensureOrgDirectoryEntryForOrg(organization, currentUid);
+  }
+
   let accessRequests: AccessRequest[] = [];
   if (currentUserRole === 'ADMINISTRATIVO') {
     try {
@@ -1807,7 +2053,7 @@ export async function loadPortfolioSnapshotFromFirestore(
         .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     } catch (err) {
-      console.warn('[ActivePMO AccessRequests Load Notice]', err);
+      handleFirestoreError(err, OperationType.LIST, 'accessRequests');
     }
   }
 
@@ -1842,7 +2088,7 @@ export async function loadPortfolioSnapshotFromFirestore(
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   } catch (err) {
-    console.warn('[ActivePMO Notifications Load Notice]', err);
+    handleFirestoreError(err, OperationType.LIST, `organizations/${orgId}/notifications`);
   }
 
   // Apenas ADMINISTRATIVO lista a coleção privada `members` com PII (emails); outros perfis usam `directory` + próprio doc
@@ -3815,6 +4061,143 @@ export async function archiveReportInFirestore(
 /* ============================================================================
  * GOVERNANÇA MULTI-CAMADA: APROVAÇÕES, NOTIFICAÇÕES E CONSOLE DA PLATAFORMA
  * ==========================================================================*/
+export function subscribeOrgAccessRequests(
+  orgId: string,
+  onData: (rows: AccessRequest[]) => void,
+  onError?: (err: unknown) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'accessRequests'), where('organizationId', '==', orgId), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(rows);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else console.error('[ActivePMO AccessRequests Subscription Error]', err);
+    },
+  );
+}
+
+export function subscribeOrgNotifications(
+  orgId: string,
+  role: UserRole,
+  uid: string,
+  onData: (rows: OrgNotification[]) => void,
+  onError?: (err: unknown) => void,
+): Unsubscribe {
+  const q =
+    role === 'ADMINISTRATIVO'
+      ? query(collection(db, `organizations/${orgId}/notifications`), limit(80))
+      : query(
+          collection(db, `organizations/${orgId}/notifications`),
+          where('targetUid', '==', uid),
+          limit(60),
+        );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => {
+          const n = d.data();
+          return {
+            id: d.id,
+            organizationId: orgId,
+            targetUid: n.targetUid ? String(n.targetUid) : null,
+            targetRole: n.targetRole ? (String(n.targetRole) as UserRole) : null,
+            type: String(n.type || ''),
+            title: String(n.title || ''),
+            message: String(n.message || ''),
+            relatedId: n.relatedId ? String(n.relatedId) : undefined,
+            actorName: n.actorName ? String(n.actorName) : undefined,
+            read: Boolean(n.read),
+            readAt: n.readAt ? String(n.readAt) : null,
+            createdAt: toIsoString(n.createdAt, new Date().toISOString()),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(rows);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else console.error('[ActivePMO OrgNotifications Subscription Error]', err);
+    },
+  );
+}
+
+export function subscribePlatformLiveUpdates(
+  onUpdate: (payload: {
+    orgRequests?: OrgApprovalRequest[];
+    accessRequests?: AccessRequest[];
+    notifications?: PlatformNotification[];
+  }) => void,
+  onError?: (err: unknown) => void,
+): Unsubscribe {
+  const unsubOrgReqs = onSnapshot(
+    query(collection(db, 'orgRequests'), limit(200)),
+    (snap) => {
+      const orgRequests = snap.docs
+        .map((d) => mapOrgRequestRow(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate({ orgRequests });
+    },
+    (err) => {
+      if (onError) onError(err);
+    },
+  );
+
+  const unsubAccReqs = onSnapshot(
+    query(collection(db, 'accessRequests'), limit(250)),
+    (snap) => {
+      const accessRequests = snap.docs
+        .map((d) => mapAccessRequestRow(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate({ accessRequests });
+    },
+    (err) => {
+      if (onError) onError(err);
+    },
+  );
+
+  const unsubNotifs = onSnapshot(
+    query(collection(db, 'platformNotifications'), limit(150)),
+    (snap) => {
+      const notifications: PlatformNotification[] = snap.docs
+        .map((d) => {
+          const n = d.data();
+          return {
+            id: d.id,
+            type: String(n.type || ''),
+            title: String(n.title || ''),
+            message: String(n.message || ''),
+            organizationId: n.organizationId ? String(n.organizationId) : undefined,
+            orgName: n.orgName ? String(n.orgName) : undefined,
+            relatedId: n.relatedId ? String(n.relatedId) : undefined,
+            actorName: n.actorName ? String(n.actorName) : undefined,
+            read: Boolean(n.read),
+            readAt: n.readAt ? String(n.readAt) : null,
+            readByUid: n.readByUid ? String(n.readByUid) : null,
+            createdAt: toIsoString(n.createdAt, new Date().toISOString()),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate({ notifications });
+    },
+    (err) => {
+      if (onError) onError(err);
+    },
+  );
+
+  return () => {
+    unsubOrgReqs();
+    unsubAccReqs();
+    unsubNotifs();
+  };
+}
+
 export async function reviewAccessRequestInFirestore(params: {
   request: AccessRequest;
   decision: 'APPROVED' | 'REJECTED';
@@ -3828,8 +4211,17 @@ export async function reviewAccessRequestInFirestore(params: {
   const { request: req, decision, actor } = params;
   const nowIso = new Date().toISOString();
 
+  if (req.requesterUid === actor.uid) {
+    throw new Error('Autoaprovação não é permitida. Outro administrador deve analisar esta solicitação.');
+  }
+  if (req.status !== 'PENDING') {
+    throw new Error('Esta solicitação já foi processada anteriormente.');
+  }
   if (decision === 'APPROVED' && !params.assignedRole) {
     throw new Error('Selecione explicitamente o perfil do usuário (ADMINISTRATIVO, USUÁRIO ou VISUALIZADOR) antes de aprovar.');
+  }
+  if (decision === 'REJECTED' && !(params.justification || '').trim()) {
+    throw new Error('Informe uma justificativa para rejeitar a solicitação.');
   }
 
   try {
@@ -3840,9 +4232,9 @@ export async function reviewAccessRequestInFirestore(params: {
       unitIds: decision === 'APPROVED' ? params.unitIds ?? [] : [],
       projectIds: decision === 'APPROVED' ? params.projectIds ?? [] : [],
       reviewedByUid: actor.uid,
-      reviewedByName: actor.name,
+      reviewedByName: actor.name.slice(0, 140),
       reviewedAt: nowIso,
-      decisionJustification: (params.justification || '').trim() || null,
+      decisionJustification: (params.justification || '').trim().slice(0, 2000) || null,
       updatedAt: serverTimestamp(),
     });
 
@@ -3856,8 +4248,8 @@ export async function reviewAccessRequestInFirestore(params: {
         id: req.requesterUid,
         organizationId: req.organizationId,
         uid: req.requesterUid,
-        name: req.requesterName,
-        email: req.requesterEmail,
+        name: req.requesterName.slice(0, 140),
+        email: req.requesterEmail.slice(0, 160),
         role: assignedRole,
         active: true,
         status: 'ACTIVE',
@@ -3866,7 +4258,7 @@ export async function reviewAccessRequestInFirestore(params: {
         projectIds,
         lastAccess: null,
         approvedByUid: actor.uid,
-        approvedByName: actor.name,
+        approvedByName: actor.name.slice(0, 140),
         approvedAt: nowIso,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -3876,7 +4268,7 @@ export async function reviewAccessRequestInFirestore(params: {
         id: req.requesterUid,
         organizationId: req.organizationId,
         uid: req.requesterUid,
-        name: req.requesterName,
+        name: req.requesterName.slice(0, 140),
         role: assignedRole,
         active: true,
         status: 'ACTIVE',
@@ -3888,8 +4280,8 @@ export async function reviewAccessRequestInFirestore(params: {
 
       await setDoc(doc(db, `userMemberships/${req.requesterUid}/orgs`, req.organizationId), {
         organizationId: req.organizationId,
-        orgCode: req.orgCode,
-        orgName: req.orgName,
+        orgCode: req.orgCode.slice(0, 32),
+        orgName: req.orgName.slice(0, 160),
         env: req.env,
         role: assignedRole,
         active: true,
@@ -3906,16 +4298,14 @@ export async function reviewAccessRequestInFirestore(params: {
       targetUid: req.requesterUid,
       targetRole: decision === 'APPROVED' ? params.assignedRole : null,
       type: decision === 'APPROVED' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
-      title:
-        decision === 'APPROVED'
-          ? `Acesso aprovado em ${req.orgName}`
-          : `Solicitação de acesso recusada (${req.orgName})`,
-      message:
-        decision === 'APPROVED'
-          ? `Sua solicitação foi aprovada por ${actor.name} com perfil ${params.assignedRole}.`
-          : `Sua solicitação não foi aprovada por ${actor.name}.${params.justification ? ` Motivo: ${params.justification}` : ''}`,
+      title: (decision === 'APPROVED'
+        ? `Acesso aprovado em ${req.orgName}`
+        : `Solicitação de acesso recusada (${req.orgName})`).slice(0, 200),
+      message: (decision === 'APPROVED'
+        ? `Sua solicitação foi aprovada por ${actor.name} com perfil ${params.assignedRole}.`
+        : `Sua solicitação não foi aprovada por ${actor.name}.${params.justification ? ` Motivo: ${params.justification}` : ''}`).slice(0, 2000),
       relatedId: req.id,
-      actorName: actor.name,
+      actorName: actor.name.slice(0, 140),
       read: false,
       readAt: null,
       createdAt: serverTimestamp(),
@@ -3938,18 +4328,48 @@ export async function reviewAccessRequestInFirestore(params: {
     await setDoc(doc(db, 'platformAuditLogs', pAudId), {
       id: pAudId,
       actorUid: actor.uid,
-      actorName: actor.name,
-      actorRole: actor.role,
+      actorName: actor.name.slice(0, 140),
+      actorRole: actor.role.slice(0, 64),
       organizationId: req.organizationId,
-      orgName: req.orgName,
+      orgName: req.orgName.slice(0, 160),
       actionType: decision === 'APPROVED' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
       entityType: 'AccessRequest',
       entityId: req.id,
-      entityLabel: `${req.requesterEmail} → ${req.orgCode}`,
-      justification: (params.justification || '').trim(),
-      details: `Solicitação de acesso analisada por ${actor.name}: ${decision}.`,
+      entityLabel: `${req.requesterEmail} → ${req.orgCode}`.slice(0, 240),
+      justification: (params.justification || '').trim().slice(0, 2000),
+      details: `Solicitação de acesso analisada por ${actor.name}: ${decision}.`.slice(0, 2000),
       createdAt: serverTimestamp(),
     });
+
+    // Marca notificações de criação desta solicitação como lidas (best-effort)
+    try {
+      const relatedOrgNotifs = await getDocs(
+        query(
+          collection(db, `organizations/${req.organizationId}/notifications`),
+          where('relatedId', '==', req.id),
+          limit(10),
+        ),
+      );
+      for (const nDoc of relatedOrgNotifs.docs) {
+        const nd = nDoc.data();
+        if (nd.type === 'ACCESS_REQUEST_CREATED' && !nd.read) {
+          await updateDoc(nDoc.ref, { read: true, readAt: nowIso });
+        }
+      }
+      if (actor.role === 'PLATFORM_ADMIN') {
+        const relatedPlatNotifs = await getDocs(
+          query(collection(db, 'platformNotifications'), where('relatedId', '==', req.id), limit(10)),
+        );
+        for (const pnDoc of relatedPlatNotifs.docs) {
+          const pnd = pnDoc.data();
+          if (!pnd.read) {
+            await updateDoc(pnDoc.ref, { read: true, readAt: nowIso, readByUid: actor.uid });
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `accessRequests/${req.id}`);
   }
@@ -4074,6 +4494,7 @@ export async function loadPlatformConsoleSnapshot(): Promise<PlatformConsoleSnap
   const membersByOrg: Record<string, UserAccount[]> = {};
   await Promise.all(
     organizations.map(async (org) => {
+      void ensureOrgDirectoryEntryForOrg(org);
       try {
         const mSnap = await getDocs(query(collection(db, `organizations/${org.id}/members`), limit(150)));
         membersByOrg[org.id] = mSnap.docs.map((m) => mapMember(m.id, m.data() as Record<string, unknown>));

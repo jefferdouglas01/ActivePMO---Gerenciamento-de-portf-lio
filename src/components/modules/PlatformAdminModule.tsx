@@ -25,6 +25,7 @@ import {
   rejectPendingOrgInFirestore,
   reviewAccessRequestInFirestore,
   setOrganizationStatusInFirestore,
+  subscribePlatformLiveUpdates,
   updateOrgUserInFirestore,
   updatePlatformSettingsInFirestore,
 } from '../../lib/ppmService';
@@ -39,25 +40,38 @@ import type {
 import { ORGANIZATION_TIMEZONES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
 
-type PlatformTab = 'pending' | 'organizations' | 'requests' | 'notifications' | 'settings' | 'audit';
+export type PlatformTab = 'pending' | 'organizations' | 'requests' | 'notifications' | 'settings' | 'audit';
 
 export function PlatformAdminModule({
   actor,
+  initialTab,
+  focusTabNonce,
   onRefreshSession,
   onNotify,
   onPendingCountChange,
 }: {
   actor: { uid: string; name: string; email: string };
+  initialTab?: PlatformTab;
+  focusTabNonce?: number;
   onRefreshSession?: () => Promise<void> | void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
   onPendingCountChange?: (count: number) => void;
 }) {
   const { lang, tr, trEnum } = useLanguage();
-  const [tab, setTab] = useState<PlatformTab>('pending');
+  const [tab, setTab] = useState<PlatformTab>(initialTab || 'pending');
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<PlatformConsoleSnapshot | null>(null);
   const [search, setSearch] = useState('');
   const [orgStatusFilter, setOrgStatusFilter] = useState<'ALL' | 'ACTIVE' | 'PENDING' | 'SUSPENDED' | 'REJECTED'>('ALL');
+  const [reqFilter, setReqFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [reqSearch, setReqSearch] = useState('');
+  const [inspectingAccReq, setInspectingAccReq] = useState<AccessRequest | null>(null);
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab, focusTabNonce]);
 
   // Approve Org Modal
   const [approvingOrgReq, setApprovingOrgReq] = useState<OrgApprovalRequest | null>(null);
@@ -126,6 +140,33 @@ export function PlatformAdminModule({
   useEffect(() => {
     void loadConsole();
   }, [loadConsole]);
+
+  useEffect(() => {
+    const unsub = subscribePlatformLiveUpdates(
+      (update) => {
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            ...(update.orgRequests ? { orgRequests: update.orgRequests } : {}),
+            ...(update.accessRequests ? { accessRequests: update.accessRequests } : {}),
+            ...(update.notifications ? { notifications: update.notifications } : {}),
+          };
+        });
+      },
+      (err) => {
+        console.error('[ActivePMO Platform Live Listener Error]', err);
+      },
+    );
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!data || !onPendingCountChange) return;
+    const pendingOrgs = data.orgRequests.filter((r) => r.status === 'PENDING').length;
+    const pendingAccs = data.accessRequests.filter((r) => r.status === 'PENDING').length;
+    onPendingCountChange(pendingOrgs + pendingAccs);
+  }, [data, onPendingCountChange]);
 
   const kpis = useMemo(() => {
     if (!data) {
@@ -314,6 +355,10 @@ export function PlatformAdminModule({
   const handleReviewAccessReq = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reviewingReq) return;
+    if (reviewingReq.requesterUid === actor.uid) {
+      onNotify('error', tr('Autoaprovação não é permitida. Outro administrador deve analisar esta solicitação.', 'Self-approval is not allowed. Another administrator must review this request.'));
+      return;
+    }
     if (reqDecision === 'APPROVED' && !reqRole) {
       onNotify('error', tr('Selecione explicitamente o perfil antes de aprovar.', 'Select a role before approving.'));
       return;
@@ -396,8 +441,33 @@ export function PlatformAdminModule({
     return true;
   });
 
-  const pendingAccReqs = (data?.accessRequests ?? []).filter((r) => r.status === 'PENDING');
-  const decidedAccReqs = (data?.accessRequests ?? []).filter((r) => r.status !== 'PENDING');
+  const allAccReqs = data?.accessRequests ?? [];
+  const pendingAccReqs = allAccReqs.filter((r) => r.status === 'PENDING');
+  const approvedAccReqs = allAccReqs.filter((r) => r.status === 'APPROVED');
+  const rejectedAccReqs = allAccReqs.filter((r) => r.status === 'REJECTED');
+  const filteredAccReqs = allAccReqs.filter((r) => {
+    if (reqFilter !== 'ALL' && r.status !== reqFilter) return false;
+    if (reqSearch.trim()) {
+      const q = reqSearch.trim().toLowerCase();
+      return (
+        r.orgCode.toLowerCase().includes(q) ||
+        r.orgName.toLowerCase().includes(q) ||
+        r.requesterName.toLowerCase().includes(q) ||
+        r.requesterEmail.toLowerCase().includes(q) ||
+        (r.requesterNote || '').toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const activeAdminCountByOrg = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (!data?.membersByOrg) return map;
+    for (const [oid, members] of Object.entries(data.membersByOrg)) {
+      map[oid] = members.filter((m) => m.role === 'ADMINISTRATIVO' && m.active).length;
+    }
+    return map;
+  }, [data?.membersByOrg]);
 
   return (
     <div className="space-y-6">
@@ -576,6 +646,96 @@ export function PlatformAdminModule({
             </div>
           </div>
 
+          {/* Resumo rápido de Solicitações de Acesso de Usuários na aba Aprovações */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-[#0F2942] dark:text-white flex items-center gap-2">
+                  <span>{tr('Solicitações de Acesso a Organizações Existentes', 'Access Requests to Existing Organizations')}</span>
+                  {pendingAccReqs.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold">
+                      {pendingAccReqs.length} {tr('pendente(s)', 'pending')}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {tr(
+                    'Pedidos de ingresso enviados por usuários informando o código da organização. Organizações sem administrador ativo exigem atenção prioritária.',
+                    'Join requests submitted with an organization code. Organizations without an active administrator require priority review.',
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setReqFilter('PENDING');
+                  setTab('requests');
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-[#0F2942] dark:bg-sky-600 text-white text-xs font-semibold self-start sm:self-auto"
+              >
+                {tr('Abrir Central de Solicitações', 'Open Access Requests Center')}
+              </button>
+            </div>
+            {pendingAccReqs.length === 0 ? (
+              <div className="px-5 py-6 text-center text-xs text-slate-500">
+                {tr('Nenhuma solicitação de ingresso pendente no momento.', 'No pending join requests at the moment.')}
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                {pendingAccReqs.slice(0, 6).map((req) => {
+                  const orgAdmins = activeAdminCountByOrg[req.organizationId] ?? 0;
+                  const isSelf = req.requesterUid === actor.uid;
+                  return (
+                    <div key={req.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#0F2942] dark:text-white">{req.requesterName}</span>
+                          <span className="text-slate-500">({req.requesterEmail})</span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px] font-semibold">
+                            {req.orgCode} · {req.orgName}
+                          </span>
+                          {orgAdmins === 0 && (
+                            <span className="px-2 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300 text-[10px] font-bold">
+                              {tr('Org sem Admin ativo', 'Org has 0 active Admins')}
+                            </span>
+                          )}
+                        </div>
+                        {req.requesterNote && (
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 line-clamp-1">{req.requesterNote}</p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setInspectingAccReq(req)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          {tr('Visualizar', 'Inspect')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSelf}
+                          title={isSelf ? tr('Autoaprovação bloqueada por segurança.', 'Self-approval blocked.') : undefined}
+                          onClick={() => {
+                            setReviewingReq(req);
+                            setReqDecision('APPROVED');
+                            setReqRole('');
+                            setReqCanExport(true);
+                            setReqJustification('');
+                          }}
+                          className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-semibold"
+                        >
+                          {tr('Aprovar', 'Approve')}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {decidedOrgReqs.length > 0 && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
               <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300">
@@ -731,123 +891,178 @@ export function PlatformAdminModule({
         </div>
       )}
 
-      {/* Tab 3: Solicitações de Acesso */}
+      {/* Tab 3: Central Unificada de Solicitações de Acesso */}
       {tab === 'requests' && (
-        <div className="space-y-6">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
               <h2 className="text-sm font-bold text-[#0F2942] dark:text-white">
-                {tr('Solicitações de Acesso Pendentes (Todas as Organizações)', 'Pending Access Requests (All Organizations)')}
+                {tr('Central de Solicitações de Acesso (Todas as Organizações)', 'Access Requests Center (All Organizations)')}
               </h2>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {tr(
+                  `${pendingAccReqs.length} pendente(s) · ${approvedAccReqs.length} aprovada(s) · ${rejectedAccReqs.length} rejeitada(s)`,
+                  `${pendingAccReqs.length} pending · ${approvedAccReqs.length} approved · ${rejectedAccReqs.length} rejected`,
+                )}
+              </p>
             </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={reqSearch}
+                onChange={(e) => setReqSearch(e.target.value)}
+                placeholder={tr('Filtrar por código, organização, nome ou e-mail...', 'Filter by code, org, name, or email...')}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs min-w-[230px]"
+              />
+              <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                {(
+                  [
+                    ['ALL', tr('Todas', 'All'), allAccReqs.length],
+                    ['PENDING', tr('Pendentes', 'Pending'), pendingAccReqs.length],
+                    ['APPROVED', tr('Aprovadas', 'Approved'), approvedAccReqs.length],
+                    ['REJECTED', tr('Rejeitadas', 'Rejected'), rejectedAccReqs.length],
+                  ] as const
+                ).map(([statusKey, label, count]) => (
+                  <button
+                    key={statusKey}
+                    type="button"
+                    onClick={() => setReqFilter(statusKey)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      reqFilter === statusKey
+                        ? 'bg-[#0F2942] text-white dark:bg-sky-600'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {label} ({count})
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                   <tr>
-                    <th className="text-left px-4 py-3 font-semibold">{tr('Tipo', 'Type')}</th>
-                    <th className="text-left px-4 py-3 font-semibold">{tr('Organização', 'Organization')}</th>
                     <th className="text-left px-4 py-3 font-semibold">{tr('Solicitante', 'Requester')}</th>
-                    <th className="text-left px-4 py-3 font-semibold">{tr('Observação', 'Note')}</th>
-                    <th className="text-left px-4 py-3 font-semibold">{tr('Data', 'Date')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Organização', 'Organization')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Data da Solicitação', 'Submitted At')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Justificativa / Decisão', 'Justification / Decision')}</th>
+                    <th className="text-left px-4 py-3 font-semibold">{tr('Status / Perfil', 'Status / Role')}</th>
                     <th className="text-right px-4 py-3 font-semibold">{tr('Ações', 'Actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {pendingAccReqs.length === 0 ? (
+                  {filteredAccReqs.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        {tr('Nenhuma solicitação de acesso pendente.', 'No pending access requests.')}
+                        {tr('Nenhuma solicitação de acesso encontrada para os filtros selecionados.', 'No access requests found for the selected filters.')}
                       </td>
                     </tr>
                   ) : (
-                    pendingAccReqs.map((req) => (
-                      <tr key={req.id}>
-                        <td className="px-4 py-3 font-medium">{trEnum(req.requestType)}</td>
-                        <td className="px-4 py-3 font-semibold">{req.orgCode} · {req.orgName}</td>
-                        <td className="px-4 py-3">
-                          <div className="font-medium">{req.requesterName}</div>
-                          <div className="text-[11px] text-slate-500">{req.requesterEmail}</div>
-                        </td>
-                        <td className="px-4 py-3 text-slate-500 max-w-xs truncate">{req.requesterNote || '—'}</td>
-                        <td className="px-4 py-3 whitespace-nowrap tabular-figures text-slate-500">
-                          {formatDateTimeBR(req.createdAt, lang)}
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReviewingReq(req);
-                                setReqDecision('APPROVED');
-                                setReqRole('');
-                                setReqCanExport(true);
-                                setReqJustification('');
-                              }}
-                              className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
-                            >
-                              {tr('Aprovar', 'Approve')}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReviewingReq(req);
-                                setReqDecision('REJECTED');
-                                setReqRole('');
-                                setReqJustification('');
-                              }}
-                              className="px-3 py-1 rounded border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 font-semibold"
-                            >
-                              {tr('Rejeitar', 'Reject')}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                    filteredAccReqs.map((req) => {
+                      const isSelf = req.requesterUid === actor.uid;
+                      const isPending = req.status === 'PENDING';
+                      const orgAdmins = activeAdminCountByOrg[req.organizationId] ?? 0;
+                      return (
+                        <tr key={req.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-[#0F2942] dark:text-white">{req.requesterName}</div>
+                            <div className="text-[11px] text-slate-500">{req.requesterEmail}</div>
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              {trEnum(req.requestType)} · {req.authMethod || 'email'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold">
+                              <span className="font-mono mr-1">{req.orgCode}</span>
+                              {req.orgName}
+                            </div>
+                            {orgAdmins === 0 && (
+                              <span className="inline-block mt-1 px-2 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300 text-[10px] font-bold">
+                                {tr('Org sem Admin', 'Org without Admin')}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap tabular-figures text-slate-500">
+                            {formatDateTimeBR(req.createdAt, lang)}
+                          </td>
+                          <td className="px-4 py-3 max-w-xs text-slate-600 dark:text-slate-300">
+                            <div className="line-clamp-2">{req.requesterNote || '—'}</div>
+                            {req.decisionJustification && (
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                {tr('Decisão:', 'Decision:')} {req.decisionJustification}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(req.status)}`}>
+                              {trEnum(req.status)}
+                            </span>
+                            {req.assignedRole && (
+                              <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mt-1">
+                                {trEnum(req.assignedRole)}
+                              </div>
+                            )}
+                            {req.reviewedByName && (
+                              <div className="text-[10px] text-slate-400">{req.reviewedByName}</div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setInspectingAccReq(req)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                {tr('Visualizar', 'Inspect')}
+                              </button>
+                              {isPending && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isSelf}
+                                    title={isSelf ? tr('Autoaprovação bloqueada por segurança.', 'Self-approval blocked.') : undefined}
+                                    onClick={() => {
+                                      setReviewingReq(req);
+                                      setReqDecision('APPROVED');
+                                      setReqRole('');
+                                      setReqCanExport(true);
+                                      setReqJustification('');
+                                    }}
+                                    className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold"
+                                  >
+                                    {tr('Aprovar', 'Approve')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSelf}
+                                    title={isSelf ? tr('Autoaprovação bloqueada por segurança.', 'Self-approval blocked.') : undefined}
+                                    onClick={() => {
+                                      setReviewingReq(req);
+                                      setReqDecision('REJECTED');
+                                      setReqRole('');
+                                      setReqJustification('');
+                                    }}
+                                    className="px-3 py-1 rounded border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed font-semibold"
+                                  >
+                                    {tr('Rejeitar', 'Reject')}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
             </div>
           </div>
-
-          {decidedAccReqs.length > 0 && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300">
-                {tr('Histórico de Decisões de Acesso', 'Access Decision History')}
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500">
-                    <tr>
-                      <th className="text-left px-4 py-2.5">{tr('Organização', 'Organization')}</th>
-                      <th className="text-left px-4 py-2.5">{tr('Solicitante', 'Requester')}</th>
-                      <th className="text-left px-4 py-2.5">Status</th>
-                      <th className="text-left px-4 py-2.5">{tr('Perfil', 'Role')}</th>
-                      <th className="text-left px-4 py-2.5">{tr('Justificativa', 'Justification')}</th>
-                      <th className="text-left px-4 py-2.5">{tr('Analisado por', 'Reviewed By')}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {decidedAccReqs.map((r) => (
-                      <tr key={r.id}>
-                        <td className="px-4 py-2.5 font-medium">{r.orgCode} · {r.orgName}</td>
-                        <td className="px-4 py-2.5">{r.requesterName} ({r.requesterEmail})</td>
-                        <td className="px-4 py-2.5">
-                          <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(r.status)}`}>
-                            {trEnum(r.status)}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 font-semibold">{r.assignedRole ? trEnum(r.assignedRole) : '—'}</td>
-                        <td className="px-4 py-2.5 text-slate-500">{r.decisionJustification || '—'}</td>
-                        <td className="px-4 py-2.5 text-slate-500">
-                          {r.reviewedByName || '—'} · {formatDateTimeBR(r.reviewedAt, lang)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -860,7 +1075,19 @@ export function PlatformAdminModule({
             </div>
           ) : (
             (data?.notifications ?? []).map((n) => (
-              <div key={n.id} className={`p-4 flex items-start justify-between gap-4 text-xs ${n.read ? 'opacity-70' : 'bg-sky-50/40 dark:bg-sky-950/20'}`}>
+              <div
+                key={n.id}
+                onClick={() => {
+                  if (!n.read) void handleMarkNotifRead(n.id);
+                  if (n.type.includes('ACCESS_REQUEST')) {
+                    setReqFilter('PENDING');
+                    setTab('requests');
+                  } else if (n.type.includes('ORG')) {
+                    setTab('pending');
+                  }
+                }}
+                className={`p-4 flex items-start justify-between gap-4 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${n.read ? 'opacity-70' : 'bg-sky-50/40 dark:bg-sky-950/20'}`}
+              >
                 <div>
                   <div className="flex items-center gap-2">
                     {!n.read && <span className="w-2 h-2 rounded-full bg-sky-600" />}
@@ -873,7 +1100,10 @@ export function PlatformAdminModule({
                 {!n.read && (
                   <button
                     type="button"
-                    onClick={() => handleMarkNotifRead(n.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleMarkNotifRead(n.id);
+                    }}
                     className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-semibold shrink-0 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
                     {tr('Marcar como lida', 'Mark as read')}
@@ -1311,6 +1541,104 @@ export function PlatformAdminModule({
               </button>
             </div>
           </form>
+        )}
+      </Modal>
+
+      {/* Modal Visualizar Solicitação de Acesso */}
+      <Modal
+        open={Boolean(inspectingAccReq)}
+        title={
+          inspectingAccReq
+            ? tr(`Detalhes da Solicitação — ${inspectingAccReq.requesterName}`, `Request Details — ${inspectingAccReq.requesterName}`)
+            : ''
+        }
+        onClose={() => setInspectingAccReq(null)}
+        maxWidth="max-w-lg"
+      >
+        {inspectingAccReq && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <div>
+                <div className="text-[11px] text-slate-400">{tr('Solicitante', 'Requester')}</div>
+                <div className="font-semibold">{inspectingAccReq.requesterName}</div>
+                <div className="text-slate-500">{inspectingAccReq.requesterEmail}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">{tr('Organização', 'Organization')}</div>
+                <div className="font-semibold font-mono">{inspectingAccReq.orgCode}</div>
+                <div className="text-slate-500">{inspectingAccReq.orgName} ({inspectingAccReq.env})</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">{tr('Data da Solicitação', 'Submitted At')}</div>
+                <div className="font-medium">{formatDateTimeBR(inspectingAccReq.createdAt, lang)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Status</div>
+                <span className={`inline-block mt-0.5 px-2 py-0.5 rounded border text-[11px] font-semibold ${getStatusBadgeClass(inspectingAccReq.status)}`}>
+                  {trEnum(inspectingAccReq.status)}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] font-semibold text-slate-500 mb-1">{tr('Justificativa informada', 'Submitted justification')}</div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 whitespace-pre-wrap">
+                {inspectingAccReq.requesterNote || '—'}
+              </div>
+            </div>
+
+            {inspectingAccReq.decisionJustification && (
+              <div>
+                <div className="text-[11px] font-semibold text-slate-500 mb-1">{tr('Parecer da Decisão', 'Decision Rationale')}</div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
+                  {inspectingAccReq.decisionJustification}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setInspectingAccReq(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
+              >
+                {tr('Fechar', 'Close')}
+              </button>
+              {inspectingAccReq.status === 'PENDING' && inspectingAccReq.requesterUid !== actor.uid && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectingAccReq;
+                      setInspectingAccReq(null);
+                      setReviewingReq(target);
+                      setReqDecision('REJECTED');
+                      setReqRole('');
+                      setReqJustification('');
+                    }}
+                    className="px-4 py-2 rounded-lg border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 font-semibold"
+                  >
+                    {tr('Rejeitar', 'Reject')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectingAccReq;
+                      setInspectingAccReq(null);
+                      setReviewingReq(target);
+                      setReqDecision('APPROVED');
+                      setReqRole('');
+                      setReqCanExport(true);
+                      setReqJustification('');
+                    }}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                  >
+                    {tr('Aprovar', 'Approve')}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
         )}
       </Modal>
     </div>

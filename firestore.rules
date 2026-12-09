@@ -863,18 +863,20 @@ service cloud.firestore {
       allow list: if isPlatformAdmin();
       allow create: if isValidId(orgCodeKey) && isVerifiedUser() &&
         isValidOrgDirectory(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time && (
           isPlatformAdmin() ||
-          incoming().env == 'TEST' ||
-          incoming().status == 'PENDING'
+          isOrgAdmin(incoming().organizationId) ||
+          (
+            incoming().ownerUid == request.auth.uid &&
+            (incoming().env == 'TEST' || incoming().status == 'PENDING')
+          )
         );
       allow update: if isValidId(orgCodeKey) && isVerifiedUser() &&
         isValidOrgDirectory(incoming()) &&
         incoming().organizationId == existing().organizationId &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt && (
-          (isOrgAdmin(existing().organizationId) && incoming().diff(existing()).affectedKeys().hasOnly(['name'])) ||
+          (isOrgAdmin(existing().organizationId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'taxId'])) ||
           (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'statusReason', 'taxId']))
         );
       allow delete: if isPlatformAdmin();
@@ -934,6 +936,8 @@ service cloud.firestore {
         incoming().requesterUid == request.auth.uid &&
         incoming().status == 'PENDING' &&
         (!('assignedRole' in incoming()) || incoming().assignedRole == null) &&
+        exists(orgPath(incoming().organizationId)) &&
+        (!('status' in get(orgPath(incoming().organizationId)).data) || get(orgPath(incoming().organizationId)).data.status != 'REJECTED') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(requestId) && isVerifiedUser() &&
@@ -945,6 +949,12 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           (
             (isPlatformAdmin() || isOrgAdmin(existing().organizationId)) &&
+            existing().status == 'PENDING' &&
+            existing().requesterUid != request.auth.uid &&
+            (
+              (incoming().status == 'APPROVED' && ('assignedRole' in incoming()) && incoming().assignedRole != null && isRole(incoming().assignedRole)) ||
+              (incoming().status == 'REJECTED' && (!('assignedRole' in incoming()) || incoming().assignedRole == null))
+            ) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'assignedRole', 'canExport', 'unitIds', 'projectIds',
               'reviewedByUid', 'reviewedByName', 'reviewedAt', 'decisionJustification', 'updatedAt'

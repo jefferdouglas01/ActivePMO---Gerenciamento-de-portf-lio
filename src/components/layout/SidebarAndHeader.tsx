@@ -79,6 +79,7 @@ export function AppShell({
   pendingPlatformCount = 0,
   notifications = [],
   onMarkNotificationRead,
+  onNotificationClick,
   availableOrgs = [],
   onSwitchOrg,
   children,
@@ -99,6 +100,7 @@ export function AppShell({
   pendingPlatformCount?: number;
   notifications?: OrgNotification[];
   onMarkNotificationRead?: (id: string) => Promise<void> | void;
+  onNotificationClick?: (notif: OrgNotification) => Promise<void> | void;
   availableOrgs?: MembershipSummary[];
   onSwitchOrg?: (orgId: string, orgEnv: AppEnvironment) => Promise<void> | void;
   children: React.ReactNode;
@@ -264,7 +266,7 @@ export function AppShell({
               </span>
             )}
 
-            {organization && (
+            {(organization || platformOnlyMode || notifications.length > 0) && (
               <div className="relative">
                 <button
                   type="button"
@@ -301,14 +303,25 @@ export function AppShell({
                         {notifications.slice(0, 12).map((n) => (
                           <div
                             key={n.id}
-                            className={`p-3 text-xs space-y-1 ${n.read ? 'opacity-65' : 'bg-sky-50/50 dark:bg-sky-950/20'}`}
+                            onClick={() => {
+                              setNotifOpen(false);
+                              if (onNotificationClick) {
+                                void onNotificationClick(n);
+                              } else if (!n.read && onMarkNotificationRead) {
+                                void onMarkNotificationRead(n.id);
+                              }
+                            }}
+                            className={`p-3 text-xs space-y-1 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${n.read ? 'opacity-65' : 'bg-sky-50/50 dark:bg-sky-950/20'}`}
                           >
                             <div className="flex items-start justify-between gap-2">
                               <span className="font-semibold text-[#0F2942] dark:text-white">{n.title}</span>
                               {!n.read && onMarkNotificationRead && (
                                 <button
                                   type="button"
-                                  onClick={() => void onMarkNotificationRead(n.id)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void onMarkNotificationRead(n.id);
+                                  }}
                                   className="text-[10px] text-sky-600 font-semibold shrink-0 hover:underline"
                                 >
                                   {tr('Lida', 'Read')}

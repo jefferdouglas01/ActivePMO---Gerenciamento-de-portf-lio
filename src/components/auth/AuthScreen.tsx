@@ -57,6 +57,7 @@ export function AuthScreen({
   serviceError,
   onRetryConnection,
   onSessionSynced,
+  externalInfoMessage,
 }: {
   env: AppEnvironment;
   onChangeEnv: (env: AppEnvironment) => void;
@@ -71,6 +72,7 @@ export function AuthScreen({
   onToggleDark: () => void;
   serviceError?: string | null;
   onRetryConnection?: () => Promise<void> | void;
+  externalInfoMessage?: string | null;
   onSessionSynced: (opts?: {
     envOverride?: AppEnvironment;
     orgCodeHint?: string;
@@ -282,6 +284,15 @@ export function AuthScreen({
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
+    if (reqNote.trim().length < 3) {
+      setError(
+        tr(
+          'Informe a justificativa do pedido de acesso (mínimo 3 caracteres).',
+          'Enter your access request justification (minimum 3 characters).',
+        ),
+      );
+      return;
+    }
     setLoading(true);
     try {
       const res = await submitAccessRequestToExistingOrgInFirestore({
@@ -298,20 +309,20 @@ export function AuthScreen({
       if (res.needsVerification) {
         setInfoMsg(
           tr(
-            'Solicitação registrada! Confirme seu e-mail através do link enviado para liberar a análise de acesso.',
-            'Request recorded! Verify your email via the link sent to enable access review.',
+            `Conta criada e vinculada à solicitação para "${res.orgName}". Confirme seu e-mail através do link enviado e clique em "Já verifiquei meu e-mail" para enviar o pedido automaticamente ao administrador.`,
+            `Account created and linked to your request for "${res.orgName}". Verify your email via the link sent and click "I already verified" to submit your request automatically to the administrator.`,
           ),
         );
       } else {
         setInfoMsg(
           tr(
-            'Sua solicitação de acesso foi recebida e está aguardando aprovação de um administrador da plataforma ou da organização.',
-            'Your access request has been received and is awaiting approval by a platform or organization administrator.',
+            'Solicitação enviada com sucesso! Seu pedido de acesso foi encaminhado ao administrador da organização e está aguardando aprovação.',
+            'Request sent successfully! Your access request has been forwarded to the organization administrator and is awaiting approval.',
           ),
         );
       }
       await onSessionSynced({
-        envOverride: env,
+        envOverride: res.env ?? env,
         orgCodeHint: reqOrgCode.trim().toUpperCase(),
         sandboxRoleOverride: null,
       });
@@ -705,9 +716,9 @@ export function AuthScreen({
               {error}
             </div>
           )}
-          {infoMsg && (
+          {(infoMsg || externalInfoMessage) && (
             <div className="mb-4 px-4 py-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
-              {infoMsg}
+              {infoMsg || externalInfoMessage}
             </div>
           )}
 
@@ -800,8 +811,8 @@ export function AuthScreen({
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     {accessStatus === 'pending_approval'
                       ? tr(
-                          'Sua solicitação de acesso foi recebida e está aguardando aprovação de um administrador da plataforma ou da organização. Você receberá uma notificação após a análise.',
-                          'Your access request has been received and is awaiting approval by a platform or organization administrator. You will receive a notification after review.',
+                          'Solicitação enviada com sucesso! Seu pedido de acesso foi encaminhado ao administrador da organização e está aguardando aprovação.',
+                          'Request sent successfully! Your access request has been forwarded to the organization administrator and is awaiting approval.',
                         )
                       : pendingResolution?.reason ||
                         tr(
@@ -856,19 +867,24 @@ export function AuthScreen({
                         key={arq.id}
                         className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs flex items-center justify-between gap-3"
                       >
-                        <div>
+                        <div className="min-w-0">
                           <div className="font-semibold">
                             {arq.requestType === 'NEW_ORG_FIRST_ACCESS'
                               ? tr('Primeiro Acesso:', 'First Access:')
                               : tr('Acesso à Organização:', 'Join Organization:')}{' '}
                             {arq.orgCode} · {arq.orgName}
                           </div>
+                          {arq.requesterNote && (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                              {arq.requesterNote}
+                            </div>
+                          )}
                           <div className="text-[11px] text-slate-500">
                             {formatDateTimeBR(arq.createdAt, lang)}
                             {arq.decisionJustification ? ` · ${arq.decisionJustification}` : ''}
                           </div>
                         </div>
-                        <span className="px-2 py-0.5 rounded border text-[11px] font-semibold">
+                        <span className="px-2 py-0.5 rounded border text-[11px] font-semibold shrink-0">
                           {trEnum(arq.status)}
                         </span>
                       </div>
@@ -1219,10 +1235,13 @@ export function AuthScreen({
 
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      {tr('Justificativa / Área / Projeto de atuação', 'Justification / Department / Project')}
+                      {tr('Justificativa / Área / Projeto de atuação *', 'Justification / Department / Project *')}
                     </label>
                     <textarea
                       rows={2}
+                      required
+                      minLength={3}
+                      maxLength={1000}
                       value={reqNote}
                       onChange={(e) => setReqNote(e.target.value)}
                       placeholder={tr('Ex: Gerente de Projetos da Unidade Industrial...', 'Ex: Project Manager for Operations Unit...')}

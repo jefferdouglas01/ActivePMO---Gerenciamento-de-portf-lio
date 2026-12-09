@@ -17,7 +17,7 @@ import {
   HistoryAuditModule,
   ReportsModule,
 } from './components/modules/ReportsHistoryAdminModules';
-import { PlatformAdminModule } from './components/modules/PlatformAdminModule';
+import { PlatformAdminModule, type PlatformTab } from './components/modules/PlatformAdminModule';
 import { WeeklyReportModule } from './components/modules/WeeklyReportModule';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { ToastContainer, type ToastMessage } from './components/ui/ToastAndModal';
@@ -29,8 +29,12 @@ import {
   loadPlatformConsoleSnapshot,
   loadPortfolioSnapshotFromFirestore,
   markOrgNotificationReadInFirestore,
+  markPlatformNotificationReadInFirestore,
   resolveUserSession,
   signOutFirebase,
+  subscribeOrgAccessRequests,
+  subscribeOrgNotifications,
+  subscribePlatformLiveUpdates,
   switchActiveOrganization,
   type MembershipSummary,
 } from './lib/ppmService';
@@ -38,7 +42,9 @@ import type {
   AppEnvironment,
   DashboardFilters,
   Organization,
+  OrgNotification,
   PendingAccessResolution,
+  PlatformNotification,
   PortfolioSnapshot,
   UserAccount,
   UserRole,
@@ -85,6 +91,16 @@ function AppContent() {
   const [snapshot, setSnapshot] = useState<PortfolioSnapshot | null>(null);
 
   const [activeModule, setActiveModule] = useState<NavModule>('dashboard');
+  const [adminTabFocus, setAdminTabFocus] = useState<{
+    tab: 'company' | 'units' | 'users' | 'requests' | 'trash' | 'general';
+    nonce: number;
+  } | undefined>(undefined);
+  const [platformTabFocus, setPlatformTabFocus] = useState<{
+    tab: PlatformTab;
+    nonce: number;
+  } | undefined>(undefined);
+  const [authExternalInfo, setAuthExternalInfo] = useState<string | null>(null);
+  const [livePlatformNotifs, setLivePlatformNotifs] = useState<PlatformNotification[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
 
@@ -102,6 +118,8 @@ function AppContent() {
 
   const envRef = useRef(env);
   envRef.current = env;
+  const seenOrgReqIdsRef = useRef<Set<string> | null>(null);
+  const seenPlatReqIdsRef = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -162,6 +180,24 @@ function AppContent() {
         setIsPlatformAdmin(session.isPlatformAdmin);
         setAvailableOrgs(session.availableOrgs || []);
 
+        if (session.autoSubmittedRequest?.kind === 'access_request') {
+          const sentMsg = tr(
+            'Solicitação enviada com sucesso! Seu pedido de acesso foi encaminhado ao administrador da organização e está aguardando aprovação.',
+            'Request sent successfully! Your access request has been forwarded to the organization administrator and is awaiting approval.',
+          );
+          setAuthExternalInfo(sentMsg);
+          notify('success', sentMsg);
+        } else if (session.autoSubmittedRequest?.kind === 'org_registration') {
+          const orgMsg = tr(
+            `Solicitação de nova organização (${session.autoSubmittedRequest.orgCode}) enviada com sucesso! Aguarde a aprovação do Administrador da Plataforma.`,
+            `New organization registration request (${session.autoSubmittedRequest.orgCode}) sent! Please await Platform Administrator approval.`,
+          );
+          setAuthExternalInfo(orgMsg);
+          notify('info', orgMsg);
+        } else if (!fbUser || session.status === 'authenticated') {
+          setAuthExternalInfo(null);
+        }
+
         if (session.isPlatformAdmin) {
           try {
             const pSnap = await loadPlatformConsoleSnapshot();
@@ -169,11 +205,13 @@ function AppContent() {
               pSnap.orgRequests.filter((r) => r.status === 'PENDING').length +
               pSnap.accessRequests.filter((r) => r.status === 'PENDING').length;
             setPendingPlatformCount(pCount);
+            setLivePlatformNotifs(pSnap.notifications);
           } catch {
             setPendingPlatformCount(0);
           }
         } else {
           setPendingPlatformCount(0);
+          setLivePlatformNotifs([]);
         }
 
         if (session.status === 'platform_only') {
@@ -288,6 +326,115 @@ function AppContent() {
   const effectiveRoleForGuard: UserRole | null =
     user ? (env === 'TEST' && sandboxRoleOverride ? sandboxRoleOverride : user.role) : null;
 
+  // Assinaturas em tempo real: solicitações de acesso & notificações da organização
+  useEffect(() => {
+    const orgId = organization?.id;
+    const uid = user?.id;
+    if (!orgId || !uid || !effectiveRoleForGuard) {
+      seenOrgReqIdsRef.current = null;
+      return;
+    }
+
+    const unsubNotifs = subscribeOrgNotifications(
+      orgId,
+      effectiveRoleForGuard,
+      uid,
+      (rows) => {
+        setSnapshot((prev) => (prev ? { ...prev, notifications: rows } : prev));
+      },
+      (err) => {
+        console.error('[ActivePMO Org Notifications Live Error]', err);
+      },
+    );
+
+    let unsubReqs: (() => void) | undefined;
+    if (effectiveRoleForGuard === 'ADMINISTRATIVO') {
+      seenOrgReqIdsRef.current = null;
+      unsubReqs = subscribeOrgAccessRequests(
+        orgId,
+        (rows) => {
+          setSnapshot((prev) => (prev ? { ...prev, accessRequests: rows } : prev));
+          const pendingRows = rows.filter((r) => r.status === 'PENDING');
+          if (seenOrgReqIdsRef.current === null) {
+            seenOrgReqIdsRef.current = new Set(pendingRows.map((r) => r.id));
+          } else {
+            for (const r of pendingRows) {
+              if (!seenOrgReqIdsRef.current.has(r.id)) {
+                seenOrgReqIdsRef.current.add(r.id);
+                notify(
+                  'info',
+                  tr(
+                    `Nova solicitação de acesso: ${r.requesterName} (${r.orgCode})`,
+                    `New access request: ${r.requesterName} (${r.orgCode})`,
+                  ),
+                );
+              }
+            }
+          }
+        },
+        (err) => {
+          console.error('[ActivePMO Org AccessRequests Live Error]', err);
+        },
+      );
+    }
+
+    return () => {
+      unsubNotifs();
+      if (unsubReqs) unsubReqs();
+    };
+  }, [organization?.id, user?.id, effectiveRoleForGuard, notify, tr]);
+
+  // Assinatura em tempo real do Console da Plataforma (notificações e contadores globais)
+  useEffect(() => {
+    if (!isPlatformAdmin || !firebaseUser) {
+      seenPlatReqIdsRef.current = null;
+      return;
+    }
+
+    let pendingOrgsCount = 0;
+    let pendingAccsCount = 0;
+    seenPlatReqIdsRef.current = null;
+
+    const unsub = subscribePlatformLiveUpdates(
+      (update) => {
+        if (update.orgRequests) {
+          pendingOrgsCount = update.orgRequests.filter((r) => r.status === 'PENDING').length;
+        }
+        if (update.accessRequests) {
+          const pendingRows = update.accessRequests.filter((r) => r.status === 'PENDING');
+          pendingAccsCount = pendingRows.length;
+          if (seenPlatReqIdsRef.current === null) {
+            seenPlatReqIdsRef.current = new Set(pendingRows.map((r) => r.id));
+          } else {
+            for (const r of pendingRows) {
+              if (!seenPlatReqIdsRef.current.has(r.id)) {
+                seenPlatReqIdsRef.current.add(r.id);
+                notify(
+                  'info',
+                  tr(
+                    `Nova solicitação de acesso (${r.orgCode}): ${r.requesterName}`,
+                    `New access request (${r.orgCode}): ${r.requesterName}`,
+                  ),
+                );
+              }
+            }
+          }
+        }
+        if (update.orgRequests || update.accessRequests) {
+          setPendingPlatformCount(pendingOrgsCount + pendingAccsCount);
+        }
+        if (update.notifications) {
+          setLivePlatformNotifs(update.notifications);
+        }
+      },
+      (err) => {
+        console.error('[ActivePMO Platform Live Header Error]', err);
+      },
+    );
+
+    return () => unsub();
+  }, [isPlatformAdmin, firebaseUser, notify, tr]);
+
   useEffect(() => {
     if (isPlatformAdmin && (!user || !organization)) {
       if (activeModule !== 'platform') setActiveModule('platform');
@@ -341,6 +488,11 @@ function AppContent() {
     setAccessStatus(null);
     setPendingResolution(null);
     setIsPlatformAdmin(false);
+    setPendingPlatformCount(0);
+    setLivePlatformNotifs([]);
+    setAuthExternalInfo(null);
+    setAdminTabFocus(undefined);
+    setPlatformTabFocus(undefined);
     setAvailableOrgs([]);
     setActiveModule('dashboard');
   };
@@ -386,6 +538,21 @@ function AppContent() {
     );
   }
 
+  const mappedPlatformNotifs: OrgNotification[] = livePlatformNotifs.map((n) => ({
+    id: n.id,
+    organizationId: n.organizationId || 'platform',
+    targetUid: null,
+    targetRole: null,
+    type: n.type,
+    title: n.title,
+    message: n.message,
+    relatedId: n.relatedId,
+    actorName: n.actorName,
+    read: n.read,
+    readAt: n.readAt ?? null,
+    createdAt: n.createdAt,
+  }));
+
   // Modo exclusivo Console da Plataforma (Platform Admin sem vínculo obrigatório com tenant)
   if (isPlatformAdmin && firebaseUser && (!user || !organization || !snapshot)) {
     return (
@@ -404,6 +571,19 @@ function AppContent() {
           platformAdminName={firebaseUser.displayName || 'Administrador da Plataforma'}
           platformAdminEmail={firebaseUser.email || ''}
           pendingPlatformCount={pendingPlatformCount}
+          notifications={mappedPlatformNotifs}
+          onMarkNotificationRead={async (notifId) => {
+            await markPlatformNotificationReadInFirestore(notifId, firebaseUser.uid);
+          }}
+          onNotificationClick={async (n) => {
+            if (!n.read) {
+              void markPlatformNotificationReadInFirestore(n.id, firebaseUser.uid);
+            }
+            setPlatformTabFocus({
+              tab: n.type.includes('ACCESS_REQUEST') ? 'requests' : 'pending',
+              nonce: Date.now(),
+            });
+          }}
         >
           <PlatformAdminModule
             actor={{
@@ -411,6 +591,8 @@ function AppContent() {
               name: firebaseUser.displayName || firebaseUser.email || 'Administrador da Plataforma',
               email: firebaseUser.email || '',
             }}
+            initialTab={platformTabFocus?.tab}
+            focusTabNonce={platformTabFocus?.nonce}
             onRefreshSession={async () => {
               await syncFirebaseSession(auth?.currentUser ?? firebaseUser);
             }}
@@ -434,6 +616,7 @@ function AppContent() {
           needsOrg={needsOrg}
           accessStatus={accessStatus}
           pendingResolution={pendingResolution}
+          externalInfoMessage={authExternalInfo}
           resetOobCode={resetOobCode}
           onClearResetOobCode={clearResetOobCode}
           darkMode={darkMode}
@@ -494,6 +677,14 @@ function AppContent() {
     );
   }
 
+  const orgNotifIds = new Set((snapshot.notifications ?? []).map((n) => n.id));
+  const combinedHeaderNotifications: OrgNotification[] = isPlatformAdmin
+    ? [
+        ...(snapshot.notifications ?? []),
+        ...mappedPlatformNotifs.filter((pn) => !orgNotifIds.has(pn.id)),
+      ].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    : (snapshot.notifications ?? []);
+
   return (
     <>
       <AppShell
@@ -510,10 +701,33 @@ function AppContent() {
         platformAdminEmail={firebaseUser?.email || effectiveUser.email}
         pendingAccessCount={effectiveUser.role === 'ADMINISTRATIVO' ? pendingAccessCount : 0}
         pendingPlatformCount={pendingPlatformCount}
-        notifications={snapshot.notifications ?? []}
+        notifications={combinedHeaderNotifications}
         onMarkNotificationRead={async (notifId) => {
-          await markOrgNotificationReadInFirestore(organization.id, notifId);
-          await refreshActivePortfolio();
+          if (orgNotifIds.has(notifId)) {
+            await markOrgNotificationReadInFirestore(organization.id, notifId);
+          } else if (isPlatformAdmin && firebaseUser) {
+            await markPlatformNotificationReadInFirestore(notifId, firebaseUser.uid);
+          }
+        }}
+        onNotificationClick={async (n) => {
+          const isOrgNotif = orgNotifIds.has(n.id);
+          if (!n.read) {
+            if (isOrgNotif) {
+              void markOrgNotificationReadInFirestore(organization.id, n.id);
+            } else if (isPlatformAdmin && firebaseUser) {
+              void markPlatformNotificationReadInFirestore(n.id, firebaseUser.uid);
+            }
+          }
+          if (isOrgNotif && n.type.includes('ACCESS_REQUEST') && effectiveUser.role === 'ADMINISTRATIVO') {
+            setAdminTabFocus({ tab: 'requests', nonce: Date.now() });
+            setActiveModule('admin');
+          } else if (!isOrgNotif && isPlatformAdmin) {
+            setPlatformTabFocus({
+              tab: n.type.includes('ACCESS_REQUEST') ? 'requests' : 'pending',
+              nonce: Date.now(),
+            });
+            setActiveModule('platform');
+          }
         }}
         availableOrgs={availableOrgs}
         onSwitchOrg={async (orgId, targetEnv) => {
@@ -624,6 +838,8 @@ function AppContent() {
             snapshot={snapshot}
             user={effectiveUser}
             env={env}
+            initialTab={adminTabFocus?.tab}
+            focusTabNonce={adminTabFocus?.nonce}
             onOpenWizard={() => setShowOnboarding(true)}
             onRefresh={refreshActivePortfolio}
             onNotify={notify}
@@ -637,6 +853,8 @@ function AppContent() {
               name: firebaseUser.displayName || effectiveUser.name,
               email: firebaseUser.email || effectiveUser.email,
             }}
+            initialTab={platformTabFocus?.tab}
+            focusTabNonce={platformTabFocus?.nonce}
             onRefreshSession={async () => {
               await syncFirebaseSession(auth?.currentUser ?? firebaseUser);
             }}
