@@ -1,12 +1,13 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
-import type {
-  DashboardFilters,
-  GeneratedReportRecord,
-  PortfolioSnapshot,
-  Project,
-  ReportTypeId,
+import {
+  calculateExpectedDeviation,
+  type DashboardFilters,
+  type GeneratedReportRecord,
+  type PortfolioSnapshot,
+  type Project,
+  type ReportTypeId,
 } from '../types/ppm';
 import {
   calculateScheduleVarianceDays,
@@ -428,7 +429,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
       const committed = f?.committed ?? 0;
       const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
       const forecast = f?.forecast ?? committed + remaining;
-      const deviation = f?.expectedDeviation ?? forecast - budget;
+      const deviation = calculateExpectedDeviation(budget, forecast);
 
       totalBudgetBase += convertToBaseCurrency(budget, curr, org.baseCurrency, snapshot.exchangeRates);
       totalCommittedBase += convertToBaseCurrency(committed, curr, org.baseCurrency, snapshot.exchangeRates);
@@ -451,7 +452,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
       const committed = f?.committed ?? 0;
       const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
       const forecast = f?.forecast ?? committed + remaining;
-      const deviation = f?.expectedDeviation ?? forecast - budget;
+      const deviation = calculateExpectedDeviation(budget, forecast);
       return formatExpectedDeviation(deviation, curr, lang).pdfColor;
     });
 
@@ -483,7 +484,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
             const committed = f?.committed ?? 0;
             const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
             const forecast = f?.forecast ?? committed + remaining;
-            const deviation = f?.expectedDeviation ?? forecast - budget;
+            const deviation = calculateExpectedDeviation(budget, forecast);
             const forecastBase = convertToBaseCurrency(forecast, curr, org.baseCurrency, snapshot.exchangeRates);
             return [
               `${p.code} - ${p.name}`,
@@ -749,7 +750,13 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
       const f = finMap.get(p.id);
       const upd = updatesInPeriod.find((x) => x.projectId === p.id) || latestUpdateByProj.get(p.id);
 
-      const projDevPres = formatExpectedDeviation(f?.expectedDeviation ?? 0, f?.currency ?? p.currency, lang);
+      const projBudget = f?.budget ?? p.approvedBudget;
+      const projForecast = f?.forecast ?? p.approvedBudget;
+      const projDevPres = formatExpectedDeviation(
+        calculateExpectedDeviation(projBudget, projForecast),
+        f?.currency ?? p.currency,
+        lang,
+      );
       const baselineStr =
         p.baselineStartDate || p.baselineEndDate
           ? `${formatDateBR(p.baselineStartDate, lang)} → ${formatDateBR(p.baselineEndDate, lang)}`
@@ -890,7 +897,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
         const curr = f?.currency ?? p.currency;
         const b = f?.budget ?? p.approvedBudget;
         const fc = f?.forecast ?? b;
-        const dev = f?.expectedDeviation ?? fc - b;
+        const dev = calculateExpectedDeviation(b, fc);
         return formatExpectedDeviation(dev, curr, lang).pdfColor;
       });
       cursorY = drawSectionHeading(doc, cursorY, tr('B2. RESUMO FINANCEIRO DO PORTFÓLIO', 'B2. PORTFOLIO FINANCIAL SUMMARY'));
@@ -907,7 +914,7 @@ export async function exportPortfolioToPDF(bundle: FilteredReportBundle): Promis
           const b = f?.budget ?? p.approvedBudget;
           const cm = f?.committed ?? 0;
           const fc = f?.forecast ?? b;
-          const dev = f?.expectedDeviation ?? fc - b;
+          const dev = calculateExpectedDeviation(b, fc);
           return [
             `${p.code} - ${p.name}`,
             curr,
@@ -1161,7 +1168,7 @@ export function exportPortfolioToExcel(bundle: FilteredReportBundle): void {
     const committed = f?.committed ?? 0;
     const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
     const forecast = f?.forecast ?? committed + remaining;
-    const deviation = f?.expectedDeviation ?? forecast - budget;
+    const deviation = calculateExpectedDeviation(budget, forecast);
     return {
       [tr('Código', 'Code')]: p.code,
       [tr('Projeto', 'Project')]: p.name,

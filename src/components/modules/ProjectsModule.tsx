@@ -19,7 +19,7 @@ import {
   updateProjectInFirestore,
 } from '../../lib/ppmService';
 import type { PortfolioSnapshot, Project, ProjectPriority, ProjectStatus, UserAccount } from '../../types/ppm';
-import { CURRENCIES, PROJECT_STATUSES } from '../../types/ppm';
+import { calculateExpectedDeviation, CURRENCIES, PROJECT_STATUSES } from '../../types/ppm';
 import { DecimalInput } from '../ui/DecimalInput';
 import { Modal } from '../ui/ToastAndModal';
 
@@ -55,6 +55,7 @@ export function ProjectsModule({
   const activeUnits = snapshot.units.filter((u) => u.status === 'Ativa');
   const unitMap = new Map(snapshot.units.map((u) => [u.id, u]));
   const progMap = new Map(snapshot.programs.map((p) => [p.id, p]));
+  const finMap = new Map(snapshot.financials.map((f) => [f.projectId, f]));
 
   const [form, setForm] = useState({
     code: '',
@@ -334,6 +335,7 @@ export function ProjectsModule({
                 <th className="text-left px-4 py-3 font-semibold">{tr('Gerente', 'Manager')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Linha de Base / Prev.', 'Baseline / Forecast')}</th>
                 <th className="text-right px-4 py-3 font-semibold">{tr('Orçamento', 'Budget')}</th>
+                <th className="text-right px-4 py-3 font-semibold whitespace-nowrap">{tr('Desvio Esperado', 'Expected Dev.')}</th>
                 <th className="text-right px-4 py-3 font-semibold">{tr('Físico', 'Physical')}</th>
                 <th className="text-left px-4 py-3 font-semibold">{tr('Status', 'Status')}</th>
                 <th className="text-right px-4 py-3 font-semibold">{tr('Ações', 'Actions')}</th>
@@ -342,13 +344,22 @@ export function ProjectsModule({
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {visibleProjects.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={10} className="px-4 py-10 text-center text-slate-500">
                     {tr('Nenhum projeto cadastrado para os critérios selecionados.', 'No projects match the selected criteria.')}
                   </td>
                 </tr>
               ) : (
                 visibleProjects.map((p) => {
                   const schedVar = calculateScheduleVarianceDays(p.expectedEndDate, p.baselineEndDate);
+                  const pf = finMap.get(p.id);
+                  const projBudget = pf?.budget ?? p.approvedBudget;
+                  const projForecast = pf?.forecast ?? projBudget;
+                  const projDevFmt = formatExpectedDeviation(
+                    calculateExpectedDeviation(projBudget, projForecast),
+                    pf?.currency ?? p.currency,
+                    lang,
+                    0,
+                  );
                   return (
                   <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-3">
@@ -388,8 +399,11 @@ export function ProjectsModule({
                         )}
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-right tabular-figures">
-                      {formatCurrency(p.approvedBudget, p.currency, lang)}
+                    <td className="px-4 py-3 text-right tabular-figures whitespace-nowrap">
+                      {formatCurrency(projBudget, pf?.currency ?? p.currency, lang, 0)}
+                    </td>
+                    <td className={`px-4 py-3 text-right font-mono tabular-figures font-semibold whitespace-nowrap ${projDevFmt.colorClass}`}>
+                      {projDevFmt.text}
                     </td>
                     <td className="px-4 py-3 text-right tabular-figures font-semibold">{p.physicalProgress}%</td>
                     <td className="px-4 py-3">
@@ -1038,8 +1052,10 @@ function ProjectDetailPage({
             </div>
           ))}
           {(() => {
+            const detailBudget = fin?.budget ?? project.approvedBudget;
+            const detailForecast = fin?.forecast ?? project.approvedBudget;
             const dev = formatExpectedDeviation(
-              fin?.expectedDeviation ?? 0,
+              calculateExpectedDeviation(detailBudget, detailForecast),
               fin?.currency ?? project.currency,
               lang,
             );

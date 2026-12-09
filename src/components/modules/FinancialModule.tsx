@@ -66,7 +66,7 @@ export function FinancialModule({
       const committed = toBase(f?.committed ?? 0);
       const remaining = toBase(f?.remainingToCommit ?? Math.max(0, p.approvedBudget - (f?.committed ?? 0)));
       const forecast = toBase(f?.forecast ?? (f?.committed ?? 0) + (f?.remainingToCommit ?? p.approvedBudget));
-      const deviation = forecast - budget;
+      const deviation = budget - forecast;
       return {
         budget: acc.budget + budget,
         ytd: acc.ytd + ytd,
@@ -265,7 +265,7 @@ export function FinancialModule({
         committed: cur.committed + c,
         remaining: cur.remaining + r,
         forecast: cur.forecast + fc,
-        deviation: cur.deviation + (fc - b),
+        deviation: cur.deviation + (b - fc),
       });
     }
     return Array.from(map.values());
@@ -299,8 +299,8 @@ export function FinancialModule({
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {tr(
-              'Forecast = Committed + Remaining to Commit · Desvio = Forecast − Budget · YTD nunca somado ao Committed.',
-              'Forecast = Committed + Remaining to Commit · Variance = Forecast − Budget · YTD never added to Committed.',
+              'Forecast = Committed + Remaining to Commit · Desvio Esperado = Budget − Forecast · YTD nunca somado ao Committed.',
+              'Forecast = Committed + Remaining to Commit · Expected Deviation = Budget − Forecast · YTD never added to Committed.',
             )}
           </p>
         </div>
@@ -531,7 +531,7 @@ export function FinancialModule({
                   const committed = f?.committed ?? 0;
                   const remaining = f?.remainingToCommit ?? Math.max(0, budget - committed);
                   const forecast = f?.forecast ?? committed + remaining;
-                  const deviation = f?.expectedDeviation ?? forecast - budget;
+                  const deviation = budget - forecast;
                   const devFmt = formatExpectedDeviation(deviation, curr, lang, 0);
                   return (
                     <tr key={p.id}>
@@ -626,7 +626,7 @@ export function FinancialModule({
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {snapshot.financialHistory.slice(0, 30).map((fh) => {
                 const prj = snapshot.projects.find((x) => x.id === fh.projectId);
-                const devFmt = formatExpectedDeviation(fh.expectedDeviation, fh.currency, lang, 0);
+                const devFmt = formatExpectedDeviation(fh.budget - fh.forecast, fh.currency, lang, 0);
                 return (
                   <tr key={fh.id}>
                     <td className="px-4 py-2 tabular-nums whitespace-nowrap">{formatDateTimeBR(fh.createdAt, lang)}</td>

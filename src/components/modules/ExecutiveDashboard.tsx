@@ -21,6 +21,7 @@ import {
   filterProjects,
   formatCompactCurrency,
   formatDateBR,
+  formatExpectedDeviation,
   formatIsoWeekLabel,
   getStatusBadgeClass,
 } from '../../lib/formatters';
@@ -32,7 +33,7 @@ import type {
   PortfolioSnapshot,
   UserAccount,
 } from '../../types/ppm';
-import { DECISION_STATUSES, PROJECT_STATUSES } from '../../types/ppm';
+import { calculateExpectedDeviation, DECISION_STATUSES, PROJECT_STATUSES } from '../../types/ppm';
 import { Modal } from '../ui/ToastAndModal';
 import { FilterBar } from './FilterBar';
 
@@ -123,7 +124,14 @@ export function ExecutiveDashboard({
       ytd: prev.ytd + ytd,
     });
   }
-  const unitFinanceList = Array.from(unitFinanceTotals.values());
+  const unitFinanceList = Array.from(unitFinanceTotals.values()).map((u) => ({
+    ...u,
+    deviation: calculateExpectedDeviation(u.budget, u.forecast),
+  }));
+  const totalPortfolioBudget = unitFinanceList.reduce((sum, u) => sum + u.budget, 0);
+  const totalPortfolioForecast = unitFinanceList.reduce((sum, u) => sum + u.forecast, 0);
+  const totalPortfolioDeviation = calculateExpectedDeviation(totalPortfolioBudget, totalPortfolioForecast);
+  const portfolioDevPres = formatExpectedDeviation(totalPortfolioDeviation, baseCurrency, lang, 0);
   const maxUnitFinance = Math.max(1, ...unitFinanceList.map((x) => Math.max(x.budget, x.forecast)));
 
   // Modal editar Resumo Executivo
@@ -389,11 +397,16 @@ export function ExecutiveDashboard({
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               {tr(`Budget vs. Forecast por Unidade (${baseCurrency})`, `Budget vs. Forecast by Unit (${baseCurrency})`)}
             </h2>
-            <span className="text-[11px] text-slate-500">{tr('Consolidado na moeda base', 'Base currency consolidated')}</span>
+            <span className="text-[11px] text-slate-500">
+              {tr('Desvio Esperado Total:', 'Total Expected Deviation:')}{' '}
+              <strong className={`font-mono tabular-nums ${portfolioDevPres.colorClass}`}>
+                {portfolioDevPres.text}
+              </strong>
+            </span>
           </div>
           {unitFinanceList.length === 0 ? (
             <p className="text-xs text-slate-500 py-8 text-center">
@@ -405,14 +418,19 @@ export function ExecutiveDashboard({
                 const budgetW = Math.round((u.budget / maxUnitFinance) * 100);
                 const forecastW = Math.round((u.forecast / maxUnitFinance) * 100);
                 const overBudget = u.forecast > u.budget;
+                const unitDev = formatExpectedDeviation(u.deviation, baseCurrency, lang, 0);
                 return (
                   <div key={u.name} className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-slate-800 dark:text-slate-200 truncate pr-2">{u.name}</span>
                       <span className="tabular-figures text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         Budget {formatCompactCurrency(u.budget, baseCurrency, lang)} · Forecast{' '}
                         <span className={overBudget ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-emerald-600 dark:text-emerald-400 font-semibold'}>
                           {formatCompactCurrency(u.forecast, baseCurrency, lang)}
+                        </span>
+                        {' · '}
+                        <span className={`font-mono font-semibold ${unitDev.colorClass}`}>
+                          {unitDev.text}
                         </span>
                       </span>
                     </div>

@@ -642,6 +642,12 @@ export const DECISION_STATUSES: DecisionStatus[] = [
 
 export const CURRENCIES = ['BRL', 'USD', 'EUR', 'GBP'] as const;
 
+export function calculateExpectedDeviation(budget: number, forecast: number): number {
+  const safeBudget = Number.isFinite(budget) ? budget : 0;
+  const safeForecast = Number.isFinite(forecast) ? forecast : 0;
+  return safeBudget - safeForecast;
+}
+
 export function calculateFinancialMetrics(params: {
   budget: number;
   ytdBooked: number;
@@ -660,8 +666,8 @@ export function calculateFinancialMetrics(params: {
 
   // Regra obrigatória: Forecast = Committed + Remaining to Commit (YTD nunca somado ao Committed)
   const forecast = committed + remainingToCommit;
-  // Expected Deviation = Forecast - Budget
-  const expectedDeviation = forecast - budget;
+  // Regra oficial: Desvio Esperado = Budget - Forecast (> 0 economia/positivo, < 0 estouro/negativo)
+  const expectedDeviation = calculateExpectedDeviation(budget, forecast);
 
   return {
     budget,

@@ -2756,7 +2756,11 @@ export function AdministrationModule({
                   <div>
                     <div className="text-slate-500">{tr('Desvio Esperado', 'Expected Deviation')}</div>
                     {(() => {
-                      const dev = formatExpectedDeviation(inspectingDetails.financial.expectedDeviation, inspectingDetails.financial.currency, lang);
+                      const dev = formatExpectedDeviation(
+                        inspectingDetails.financial.budget - inspectingDetails.financial.forecast,
+                        inspectingDetails.financial.currency,
+                        lang,
+                      );
                       return <div className={`font-semibold ${dev.colorClass}`}>{dev.text}</div>;
                     })()}
                   </div>

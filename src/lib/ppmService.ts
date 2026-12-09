@@ -31,6 +31,7 @@ import {
 } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import {
+  calculateExpectedDeviation,
   calculateFinancialMetrics,
   CURRENCIES,
   resolveEffectiveActionStatus,
@@ -352,11 +353,16 @@ export function clearPendingRegistrationDraft(uid: string): void {
   }
 }
 
-async function ensureOrgDirectoryEntryForOrg(org: Organization, fallbackOwnerUid?: string): Promise<void> {
+async function ensureOrgDirectoryEntryForOrg(
+  org: Organization,
+  fallbackOwnerUid?: string,
+  allowTaxIdBackfill = false,
+): Promise<void> {
   if (!org.id || !org.code) return;
   const orgEnv: AppEnvironment = org.env === 'TEST' ? 'TEST' : 'OFFICIAL';
   const dirKey = orgCodeDirKey(orgEnv, org.code);
   const dirRef = doc(db, 'orgDirectory', dirKey);
+  const taxDigits = normalizeTaxIdDigits(org.taxId || '');
   try {
     const existingDir = await getDoc(dirRef);
     if (!existingDir.exists()) {
@@ -368,9 +374,25 @@ async function ensureOrgDirectoryEntryForOrg(org: Organization, fallbackOwnerUid
         ownerUid: (org.ownerUid || fallbackOwnerUid || '').trim() || org.id,
         status: org.status || 'ACTIVE',
         statusReason: org.suspensionReason || org.rejectionReason || '',
-        taxId: normalizeTaxIdDigits(org.taxId || ''),
+        taxId: taxDigits,
         createdAt: serverTimestamp(),
       });
+    }
+    if (allowTaxIdBackfill && taxDigits.length >= 4) {
+      const taxRef = doc(db, 'taxIdDirectory', taxIdDirKey(orgEnv, org.taxId || ''));
+      const existingTax = await getDoc(taxRef);
+      if (!existingTax.exists()) {
+        await setDoc(taxRef, {
+          organizationId: org.id,
+          code: org.code.trim().toUpperCase(),
+          name: (org.name || org.code).trim().slice(0, 160),
+          taxId: taxDigits,
+          env: orgEnv,
+          ownerUid: (org.ownerUid || fallbackOwnerUid || '').trim() || org.id,
+          status: org.status || 'ACTIVE',
+          createdAt: serverTimestamp(),
+        });
+      }
     }
   } catch {
     // Best-effort index backfill: non-fatal if another admin or rule guards it
@@ -1039,51 +1061,111 @@ export async function registerOrganizationInFirebase(params: {
   }
   const cleanOrgName = params.orgName.trim();
   if (cleanOrgName.length < 2) {
-    throw new Error('Informe o nome da organização.');
+    throw new Error('Informe a razão social ou nome empresarial da organização.');
   }
   const cleanTaxId = (params.taxId || '').trim();
   const cleanTaxDigits = normalizeTaxIdDigits(cleanTaxId);
+  if (cleanTaxDigits.length < 4) {
+    throw new Error('Informe o CNPJ ou identificação fiscal válida (mínimo 4 caracteres alfanuméricos).');
+  }
+  const cleanSegment = (params.segment || '').trim();
+  if (cleanSegment.length < 2) {
+    throw new Error('Informe o segmento de atuação da organização.');
+  }
+  const baseCurrency = (params.baseCurrency || 'BRL').trim().toUpperCase();
+  if (!CURRENCIES.includes(baseCurrency as (typeof CURRENCIES)[number])) {
+    throw new Error('Selecione uma moeda-base válida.');
+  }
+  const cleanAdminName = params.adminName.trim();
+  if (cleanAdminName.length < 2) {
+    throw new Error('Informe o nome completo do solicitante.');
+  }
+  const cleanAdminEmail = params.adminEmail.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanAdminEmail)) {
+    throw new Error('Informe um endereço de e-mail corporativo válido.');
+  }
 
   let firebaseUser = params.existingUser ?? auth.currentUser;
+  let createdNewAuthUser = false;
   if (!firebaseUser) {
     if (!params.password || params.password.length < 6) {
       throw new Error('Senha deve possuir no mínimo 6 caracteres.');
     }
-    const cred = await createUserWithEmailAndPassword(
-      auth,
-      params.adminEmail.trim().toLowerCase(),
-      params.password,
-    );
-    await updateProfile(cred.user, { displayName: params.adminName.trim() });
-    firebaseUser = cred.user;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, cleanAdminEmail, params.password);
+      await updateProfile(cred.user, { displayName: cleanAdminName });
+      firebaseUser = cred.user;
+      createdNewAuthUser = true;
+    } catch (authErr) {
+      const code = (authErr as { code?: string })?.code || '';
+      if (code === 'auth/email-already-in-use') {
+        throw new Error(
+          'Este e-mail já está cadastrado no Firebase Authentication. Entre primeiro pela aba "Entrar no Sistema" (ou com Google) antes de registrar a nova organização.',
+        );
+      }
+      throw authErr;
+    }
   }
 
-  // Verifica política global da plataforma (quando configurada)
-  try {
-    const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
-    if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicOrgRegistration === false) {
-      const isPlat = await checkIsPlatformAdmin(firebaseUser);
-      if (!isPlat) {
-        throw new Error('O cadastro público de novas organizações está temporariamente desabilitado pelo Administrador da Plataforma.');
+  const rollbackOrphanAuthIfNeeded = async () => {
+    if (createdNewAuthUser && firebaseUser) {
+      try {
+        await firebaseUser.delete();
+      } catch {
+        try {
+          await signOut(auth);
+        } catch {
+          // ignore
+        }
       }
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('desabilitado')) throw err;
-  }
+  };
 
-  const dirKey = orgCodeDirKey(params.env, cleanCode);
-  const existingDir = await getDoc(doc(db, 'orgDirectory', dirKey));
-  if (existingDir.exists()) {
-    throw new Error(`Já existe uma organização com o código "${cleanCode}" no ambiente ${params.env}.`);
-  }
-
-  if (cleanTaxDigits.length >= 4) {
-    const taxKey = taxIdDirKey(params.env, cleanTaxId);
-    const existingTax = await getDoc(doc(db, 'taxIdDirectory', taxKey));
-    if (existingTax.exists()) {
-      throw new Error(`O CNPJ/Identificação fiscal informado já está cadastrado no ambiente ${params.env}.`);
+  try {
+    // Verifica política global da plataforma (quando configurada)
+    try {
+      const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
+      if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicOrgRegistration === false) {
+        const isPlat = await checkIsPlatformAdmin(firebaseUser);
+        if (!isPlat) {
+          throw new Error('O cadastro público de novas organizações está temporariamente desabilitado pelo Administrador da Plataforma.');
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('desabilitado')) throw err;
     }
+
+    // Verifica duplicidade por código e documento fiscal em ambos os ambientes (OFFICIAL e TEST)
+    const dirKeyOfficial = orgCodeDirKey('OFFICIAL', cleanCode);
+    const dirKeyTest = orgCodeDirKey('TEST', cleanCode);
+    const taxKeyOfficial = taxIdDirKey('OFFICIAL', cleanTaxId);
+    const taxKeyTest = taxIdDirKey('TEST', cleanTaxId);
+
+    try {
+      const [existingDirOff, existingDirTest, existingTaxOff, existingTaxTest] = await Promise.all([
+        getDoc(doc(db, 'orgDirectory', dirKeyOfficial)),
+        getDoc(doc(db, 'orgDirectory', dirKeyTest)),
+        getDoc(doc(db, 'taxIdDirectory', taxKeyOfficial)),
+        getDoc(doc(db, 'taxIdDirectory', taxKeyTest)),
+      ]);
+      if (existingDirOff.exists() || existingDirTest.exists()) {
+        throw new Error(`Já existe uma organização cadastrada com o código "${cleanCode}".`);
+      }
+      if (existingTaxOff.exists() || existingTaxTest.exists()) {
+        throw new Error('Já existe uma organização cadastrada com o CNPJ / identificação fiscal informada.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Já existe')) throw err;
+      handleFirestoreError(err, OperationType.GET, `orgDirectory/${dirKeyOfficial}`);
+    }
+  } catch (precheckErr) {
+    await rollbackOrphanAuthIfNeeded();
+    throw precheckErr;
   }
+
+  const timezone = params.timezone || DEFAULT_TIMEZONE;
+  const requesterName = cleanAdminName || firebaseUser.displayName || 'Solicitante';
+  const requesterEmail = (firebaseUser.email || cleanAdminEmail).trim().toLowerCase();
 
   if (!firebaseUser.emailVerified) {
     savePendingRegistrationDraft(firebaseUser.uid, {
@@ -1091,11 +1173,11 @@ export async function registerOrganizationInFirebase(params: {
       orgCode: cleanCode,
       orgName: cleanOrgName,
       taxId: cleanTaxId,
-      segment: (params.segment || '').trim(),
-      baseCurrency: (params.baseCurrency || 'BRL').toUpperCase(),
-      timezone: params.timezone || DEFAULT_TIMEZONE,
-      adminName: params.adminName.trim(),
-      adminEmail: (firebaseUser.email || params.adminEmail).trim().toLowerCase(),
+      segment: cleanSegment,
+      baseCurrency,
+      timezone,
+      adminName: requesterName,
+      adminEmail: requesterEmail,
       env: params.env,
       createdAtIso: new Date().toISOString(),
     });
@@ -1108,180 +1190,38 @@ export async function registerOrganizationInFirebase(params: {
     };
   }
 
+  // Fluxo A — Nova Organização / Primeiro Acesso: sempre registrada como PENDING sem privilégios automáticos
   const orgId = makeId('org');
-  const nowIso = new Date().toISOString();
-  const baseCurrency = (params.baseCurrency || 'BRL').toUpperCase();
-  const timezone = params.timezone || DEFAULT_TIMEZONE;
+  const dirKey = orgCodeDirKey(params.env, cleanCode);
+  const taxKey = taxIdDirKey(params.env, cleanTaxId);
   const currentPeriod = getCurrentIsoWeekKey(timezone);
-  const requesterName = params.adminName.trim() || firebaseUser.displayName || 'Solicitante';
-  const requesterEmail = (firebaseUser.email || params.adminEmail).trim().toLowerCase();
-  const authMethod = params.authMethod || (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
+  const authMethod =
+    params.authMethod ||
+    (firebaseUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'email');
 
-  if (params.env === 'OFFICIAL') {
-    const orgReqId = makeId('oreq');
-    const accReqId = makeId('areq');
-    const pNotifId = makeId('pnf');
-    const pAudId = makeId('paud');
+  const orgReqId = makeId('oreq');
+  const accReqId = makeId('areq');
+  const pNotifId = makeId('pnf');
+  const pAudId = makeId('paud');
 
-    try {
-      await setDoc(doc(db, 'organizations', orgId), {
-        id: orgId,
-        code: cleanCode,
-        name: cleanOrgName,
-        taxId: cleanTaxId,
-        segment: (params.segment || '').trim(),
-        baseCurrency,
-        currentPeriod,
-        timezone,
-        status: 'PENDING',
-        requestedByUid: firebaseUser.uid,
-        requestedByName: requesterName,
-        requestedByEmail: requesterEmail,
-        onboardingCompleted: false,
-        env: params.env,
-        ownerUid: firebaseUser.uid,
-        clientCompanyName: cleanOrgName,
-        clientLogoDataUrl: '',
-        clientLogoUpdatedAt: null,
-        managingCompanyName: '',
-        managingLogoDataUrl: '',
-        managingLogoUpdatedAt: null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await setDoc(doc(db, 'orgDirectory', dirKey), {
-        organizationId: orgId,
-        code: cleanCode,
-        name: cleanOrgName,
-        env: params.env,
-        ownerUid: firebaseUser.uid,
-        status: 'PENDING',
-        statusReason: 'Aguardando aprovação do Administrador da Plataforma.',
-        taxId: cleanTaxDigits || '',
-        createdAt: serverTimestamp(),
-      });
-
-      if (cleanTaxDigits.length >= 4) {
-        await setDoc(doc(db, 'taxIdDirectory', taxIdDirKey(params.env, cleanTaxId)), {
-          organizationId: orgId,
-          code: cleanCode,
-          name: cleanOrgName,
-          taxId: cleanTaxDigits,
-          env: params.env,
-          ownerUid: firebaseUser.uid,
-          status: 'PENDING',
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      await setDoc(doc(db, 'orgRequests', orgReqId), {
-        id: orgReqId,
-        organizationId: orgId,
-        orgCode: cleanCode,
-        orgName: cleanOrgName,
-        taxId: cleanTaxId,
-        segment: (params.segment || '').trim(),
-        baseCurrency,
-        timezone,
-        env: params.env,
-        requesterUid: firebaseUser.uid,
-        requesterName,
-        requesterEmail,
-        authMethod,
-        status: 'PENDING',
-        designatedAdminUid: null,
-        designatedAdminRole: null,
-        reviewedByUid: null,
-        reviewedByName: null,
-        reviewedAt: null,
-        decisionJustification: null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await setDoc(doc(db, 'accessRequests', accReqId), {
-        id: accReqId,
-        organizationId: orgId,
-        orgCode: cleanCode,
-        orgName: cleanOrgName,
-        env: params.env,
-        requestType: 'NEW_ORG_FIRST_ACCESS',
-        requesterUid: firebaseUser.uid,
-        requesterName,
-        requesterEmail,
-        authMethod,
-        requesterNote: `Solicitação inicial vinculada ao cadastro da organização ${cleanOrgName} (${cleanCode}).`,
-        status: 'PENDING',
-        assignedRole: null,
-        canExport: true,
-        unitIds: [],
-        projectIds: [],
-        reviewedByUid: null,
-        reviewedByName: null,
-        reviewedAt: null,
-        decisionJustification: null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await setDoc(doc(db, 'platformNotifications', pNotifId), {
-        id: pNotifId,
-        type: 'NEW_ORG_REQUEST',
-        title: `Nova organização pendente: ${cleanOrgName}`,
-        message: `${requesterName} (${requesterEmail}) solicitou a criação da organização ${cleanOrgName} (${cleanCode}).`,
-        organizationId: orgId,
-        orgName: cleanOrgName,
-        relatedId: orgReqId,
-        actorName: requesterName,
-        read: false,
-        readAt: null,
-        readByUid: null,
-        createdAt: serverTimestamp(),
-      });
-
-      await setDoc(doc(db, 'platformAuditLogs', pAudId), {
-        id: pAudId,
-        actorUid: firebaseUser.uid,
-        actorName: requesterName,
-        actorRole: 'SOLICITANTE',
-        organizationId: orgId,
-        orgName: cleanOrgName,
-        actionType: 'ORG_REGISTRATION_REQUESTED',
-        entityType: 'OrgRequest',
-        entityId: orgReqId,
-        entityLabel: `${cleanCode} · ${cleanOrgName}`,
-        details: `Solicitação de criação da organização ${cleanOrgName} (${cleanCode}) enviada para aprovação da plataforma.`,
-        createdAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `orgRequests/${orgReqId}`);
-    }
-
-    return {
-      user: firebaseUser,
-      organizationId: orgId,
-      needsVerification: false,
-      pendingApproval: true,
-    };
-  }
-
-  // Ambiente TEST: criação direta em modo Sandbox
   try {
     await setDoc(doc(db, 'organizations', orgId), {
       id: orgId,
       code: cleanCode,
       name: cleanOrgName,
       taxId: cleanTaxId,
-      segment: (params.segment || '').trim(),
+      segment: cleanSegment,
       baseCurrency,
       currentPeriod,
       timezone,
-      status: 'ACTIVE',
+      status: 'PENDING',
+      requestedByUid: firebaseUser.uid,
+      requestedByName: requesterName.slice(0, 140),
+      requestedByEmail: requesterEmail.slice(0, 160),
       onboardingCompleted: false,
       env: params.env,
       ownerUid: firebaseUser.uid,
-      clientCompanyName: cleanOrgName,
+      clientCompanyName: cleanOrgName.slice(0, 160),
       clientLogoDataUrl: '',
       clientLogoUpdatedAt: null,
       managingCompanyName: '',
@@ -1291,94 +1231,123 @@ export async function registerOrganizationInFirebase(params: {
       updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'orgDirectory', dirKey), {
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, 'orgDirectory', dirKey), {
       organizationId: orgId,
       code: cleanCode,
-      name: cleanOrgName,
+      name: cleanOrgName.slice(0, 160),
       env: params.env,
       ownerUid: firebaseUser.uid,
-      status: 'ACTIVE',
-      taxId: cleanTaxDigits || '',
+      status: 'PENDING',
+      statusReason: 'Aguardando aprovação do Administrador da Plataforma.',
+      taxId: cleanTaxDigits,
       createdAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, `organizations/${orgId}/members`, firebaseUser.uid), {
-      id: firebaseUser.uid,
+    batch.set(doc(db, 'taxIdDirectory', taxKey), {
       organizationId: orgId,
-      uid: firebaseUser.uid,
-      name: requesterName,
-      email: requesterEmail,
-      role: 'ADMINISTRATIVO',
-      active: true,
-      status: 'ACTIVE',
+      code: cleanCode,
+      name: cleanOrgName.slice(0, 160),
+      taxId: cleanTaxDigits,
+      env: params.env,
+      ownerUid: firebaseUser.uid,
+      status: 'PENDING',
+      createdAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'orgRequests', orgReqId), {
+      id: orgReqId,
+      organizationId: orgId,
+      orgCode: cleanCode,
+      orgName: cleanOrgName.slice(0, 160),
+      taxId: cleanTaxId.slice(0, 40),
+      segment: cleanSegment.slice(0, 100),
+      baseCurrency,
+      timezone,
+      env: params.env,
+      requesterUid: firebaseUser.uid,
+      requesterName: requesterName.slice(0, 140),
+      requesterEmail: requesterEmail.slice(0, 160),
+      authMethod,
+      status: 'PENDING',
+      designatedAdminUid: null,
+      designatedAdminRole: null,
+      reviewedByUid: null,
+      reviewedByName: null,
+      reviewedAt: null,
+      decisionJustification: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'accessRequests', accReqId), {
+      id: accReqId,
+      organizationId: orgId,
+      orgCode: cleanCode,
+      orgName: cleanOrgName.slice(0, 160),
+      env: params.env,
+      requestType: 'NEW_ORG_FIRST_ACCESS',
+      requesterUid: firebaseUser.uid,
+      requesterName: requesterName.slice(0, 140),
+      requesterEmail: requesterEmail.slice(0, 160),
+      authMethod,
+      requesterNote: `Solicitação inicial vinculada ao cadastro da organização ${cleanOrgName} (${cleanCode}).`.slice(0, 1000),
+      status: 'PENDING',
+      assignedRole: null,
       canExport: true,
       unitIds: [],
       projectIds: [],
-      lastAccess: nowIso,
+      reviewedByUid: null,
+      reviewedByName: null,
+      reviewedAt: null,
+      decisionJustification: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, `organizations/${orgId}/directory`, firebaseUser.uid), {
-      id: firebaseUser.uid,
+    batch.set(doc(db, 'platformNotifications', pNotifId), {
+      id: pNotifId,
+      type: 'NEW_ORG_REQUEST',
+      title: `Nova organização pendente: ${cleanOrgName}`.slice(0, 200),
+      message: `${requesterName} (${requesterEmail}) solicitou a criação da organização ${cleanOrgName} (${cleanCode}).`.slice(0, 2000),
       organizationId: orgId,
-      uid: firebaseUser.uid,
-      name: requesterName,
-      role: 'ADMINISTRATIVO',
-      active: true,
-      status: 'ACTIVE',
-      unitIds: [],
-      projectIds: [],
+      orgName: cleanOrgName.slice(0, 160),
+      relatedId: orgReqId,
+      actorName: requesterName.slice(0, 140),
+      read: false,
+      readAt: null,
+      readByUid: null,
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, `userMemberships/${firebaseUser.uid}/orgs`, orgId), {
+    batch.set(doc(db, 'platformAuditLogs', pAudId), {
+      id: pAudId,
+      actorUid: firebaseUser.uid,
+      actorName: requesterName.slice(0, 140),
+      actorRole: 'SOLICITANTE',
       organizationId: orgId,
-      orgCode: cleanCode,
-      orgName: cleanOrgName,
-      env: params.env,
-      role: 'ADMINISTRATIVO',
-      active: true,
-      status: 'ACTIVE',
+      orgName: cleanOrgName.slice(0, 160),
+      actionType: 'ORG_REGISTRATION_REQUESTED',
+      entityType: 'OrgRequest',
+      entityId: orgReqId,
+      entityLabel: `${cleanCode} · ${cleanOrgName}`.slice(0, 240),
+      details: `Solicitação de criação da organização ${cleanOrgName} (${cleanCode}) enviada para aprovação da plataforma.`.slice(0, 2000),
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'userProfiles', firebaseUser.uid), {
-      uid: firebaseUser.uid,
-      activeOrgId: orgId,
-      env: params.env,
-      updatedAt: serverTimestamp(),
-    });
-
-    const defaultRates: Record<string, number> = { BRL: 1, USD: 5.7, EUR: 6.1, GBP: 7.2 };
-    for (const curr of CURRENCIES) {
-      await setDoc(doc(db, `organizations/${orgId}/exchangeRates`, curr), {
-        id: `rate-${curr.toLowerCase()}`,
-        organizationId: orgId,
-        currency: curr,
-        rateToBase: curr === baseCurrency ? 1 : defaultRates[curr] ?? 1,
-        updatedBy: curr === baseCurrency ? 'Moeda Base' : 'Inicialização',
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await recordAuditEntry(orgId, {
-      userId: firebaseUser.uid,
-      userName: requesterName,
-      userRole: 'ADMINISTRATIVO',
-      actionType: 'ORG_CREATED',
-      entityType: 'Organization',
-      entityId: orgId,
-      entityLabel: cleanOrgName,
-      details: `Organização ${cleanCode} criada no ambiente ${params.env}.`,
-    });
+    await batch.commit();
+    clearPendingRegistrationDraft(firebaseUser.uid);
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `organizations/${orgId}`);
+    handleFirestoreError(err, OperationType.WRITE, `orgRequests/${orgReqId}`);
   }
 
-  return { user: firebaseUser, organizationId: orgId, needsVerification: false, pendingApproval: false };
+  return {
+    user: firebaseUser,
+    organizationId: orgId,
+    needsVerification: false,
+    pendingApproval: true,
+  };
 }
 
 export async function submitAccessRequestToExistingOrgInFirestore(params: {
@@ -1418,58 +1387,94 @@ export async function submitAccessRequestToExistingOrgInFirestore(params: {
   }
 
   let firebaseUser = params.existingUser ?? auth.currentUser;
+  let createdNewAuthUser = false;
   if (!firebaseUser) {
     if (!params.password || params.password.length < 6) {
       throw new Error('Senha deve possuir no mínimo 6 caracteres.');
     }
-    const cred = await createUserWithEmailAndPassword(
-      auth,
-      cleanRequesterEmail,
-      params.password,
-    );
-    await updateProfile(cred.user, { displayName: cleanRequesterName });
-    firebaseUser = cred.user;
+    try {
+      const cred = await createUserWithEmailAndPassword(
+        auth,
+        cleanRequesterEmail,
+        params.password,
+      );
+      await updateProfile(cred.user, { displayName: cleanRequesterName });
+      firebaseUser = cred.user;
+      createdNewAuthUser = true;
+    } catch (authErr) {
+      const code = (authErr as { code?: string })?.code || '';
+      if (code === 'auth/email-already-in-use') {
+        throw new Error(
+          'Este e-mail já está cadastrado no Firebase Authentication. Entre primeiro pela aba "Entrar no Sistema" (ou com Google) antes de enviar a solicitação.',
+        );
+      }
+      throw authErr;
+    }
   }
+
+  const rollbackOrphanAuthIfNeeded = async () => {
+    if (createdNewAuthUser && firebaseUser) {
+      try {
+        await firebaseUser.delete();
+      } catch {
+        try {
+          await signOut(auth);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  let targetOrgId = '';
+  let targetOrgName = cleanCode;
+  let targetEnv: AppEnvironment = params.env;
+  let targetStatus = 'ACTIVE';
 
   try {
-    const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
-    if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicAccessRequests === false) {
-      throw new Error('As solicitações públicas de acesso estão desabilitadas pelo Administrador da Plataforma.');
+    try {
+      const platSettingsSnap = await getDoc(doc(db, 'platformSettings', 'global'));
+      if (platSettingsSnap.exists() && platSettingsSnap.data().allowPublicAccessRequests === false) {
+        throw new Error('As solicitações públicas de acesso estão desabilitadas pelo Administrador da Plataforma.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('desabilitadas')) throw err;
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('desabilitadas')) throw err;
-  }
 
-  // Busca case-insensitive priorizando ambiente atual, com fallback para o outro ambiente
-  const preferredKey = orgCodeDirKey(params.env, cleanCode);
-  const alternateEnv: AppEnvironment = params.env === 'OFFICIAL' ? 'TEST' : 'OFFICIAL';
-  const alternateKey = orgCodeDirKey(alternateEnv, cleanCode);
+    // Busca case-insensitive priorizando ambiente atual, com fallback para o outro ambiente
+    const preferredKey = orgCodeDirKey(params.env, cleanCode);
+    const alternateEnv: AppEnvironment = params.env === 'OFFICIAL' ? 'TEST' : 'OFFICIAL';
+    const alternateKey = orgCodeDirKey(alternateEnv, cleanCode);
 
-  let dirSnap;
-  try {
-    dirSnap = await getDoc(doc(db, 'orgDirectory', preferredKey));
-    if (!dirSnap.exists()) {
-      dirSnap = await getDoc(doc(db, 'orgDirectory', alternateKey));
+    let dirSnap;
+    try {
+      dirSnap = await getDoc(doc(db, 'orgDirectory', preferredKey));
+      if (!dirSnap.exists()) {
+        dirSnap = await getDoc(doc(db, 'orgDirectory', alternateKey));
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `orgDirectory/${preferredKey}`);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `orgDirectory/${preferredKey}`);
-  }
 
-  if (!dirSnap || !dirSnap.exists()) {
-    throw new Error(`Nenhuma organização encontrada com o código "${cleanCode}". Confira o código com o administrador da organização.`);
-  }
+    if (!dirSnap || !dirSnap.exists()) {
+      throw new Error(`Nenhuma organização encontrada com o código "${cleanCode}". Confira o código com o administrador ou utilize "Nova Organização / Primeiro Acesso".`);
+    }
 
-  const dirData = dirSnap.data();
-  const targetOrgId = String(dirData.organizationId || '');
-  const targetOrgName = String(dirData.name || cleanCode);
-  const targetEnv = (dirData.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment;
-  const targetStatus = String(dirData.status || 'ACTIVE');
+    const dirData = dirSnap.data();
+    targetOrgId = String(dirData.organizationId || '');
+    targetOrgName = String(dirData.name || cleanCode);
+    targetEnv = (dirData.env === 'OFFICIAL' ? 'OFFICIAL' : 'TEST') as AppEnvironment;
+    targetStatus = String(dirData.status || 'ACTIVE');
 
-  if (!targetOrgId) {
-    throw new Error(`Registro de diretório inválido para o código "${cleanCode}". Contate o Administrador da Plataforma.`);
-  }
-  if (targetStatus === 'REJECTED') {
-    throw new Error(`A organização "${targetOrgName}" encontra-se rejeitada e não aceita novas solicitações.`);
+    if (!targetOrgId) {
+      throw new Error(`Registro de diretório inválido para o código "${cleanCode}". Contate o Administrador da Plataforma.`);
+    }
+    if (targetStatus === 'REJECTED') {
+      throw new Error(`A organização "${targetOrgName}" encontra-se rejeitada e não aceita novas solicitações.`);
+    }
+  } catch (lookupErr) {
+    await rollbackOrphanAuthIfNeeded();
+    throw lookupErr;
   }
 
   const requesterName = cleanRequesterName || firebaseUser.displayName || 'Solicitante';
@@ -2373,39 +2378,47 @@ export async function loadPortfolioSnapshotFromFirestore(
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     financials: finRows
       .filter((f) => activeProjectIdSet.has(String(f.projectId)))
-      .map((f) => ({
-        id: String(f.id),
-        organizationId: orgId,
-        projectId: String(f.projectId),
-        currency: String(f.currency || organization.baseCurrency),
-        budget: Number(f.budget ?? 0),
-        ytdBooked: Number(f.ytdBooked ?? 0),
-        committed: Number(f.committed ?? 0),
-        remainingToCommit: Number(f.remainingToCommit ?? 0),
-        manualRemainingOverride: Boolean(f.manualRemainingOverride),
-        forecast: Number(f.forecast ?? 0),
-        expectedDeviation: Number(f.expectedDeviation ?? 0),
-        updatedByName: String(f.updatedByName || ''),
-        updatedAt: toIsoString(f.updatedAt, new Date().toISOString()),
-      })),
+      .map((f) => {
+        const budget = Number(f.budget ?? 0);
+        const forecast = Number(f.forecast ?? 0);
+        return {
+          id: String(f.id),
+          organizationId: orgId,
+          projectId: String(f.projectId),
+          currency: String(f.currency || organization.baseCurrency),
+          budget,
+          ytdBooked: Number(f.ytdBooked ?? 0),
+          committed: Number(f.committed ?? 0),
+          remainingToCommit: Number(f.remainingToCommit ?? 0),
+          manualRemainingOverride: Boolean(f.manualRemainingOverride),
+          forecast,
+          expectedDeviation: calculateExpectedDeviation(budget, forecast),
+          updatedByName: String(f.updatedByName || ''),
+          updatedAt: toIsoString(f.updatedAt, new Date().toISOString()),
+        };
+      }),
     financialHistory: fhRows
       .filter((fh) => activeProjectIdSet.has(String(fh.projectId)))
-      .map((fh) => ({
-        id: String(fh.id),
-        organizationId: orgId,
-        projectId: String(fh.projectId),
-        currency: String(fh.currency || organization.baseCurrency),
-        budget: Number(fh.budget ?? 0),
-        ytdBooked: Number(fh.ytdBooked ?? 0),
-        committed: Number(fh.committed ?? 0),
-        remainingToCommit: Number(fh.remainingToCommit ?? 0),
-        forecast: Number(fh.forecast ?? 0),
-        expectedDeviation: Number(fh.expectedDeviation ?? 0),
-        source: (String(fh.source || 'Manual') as FinancialHistoryEntry['source']),
-        changedByName: String(fh.changedByName || ''),
-        note: String(fh.note || ''),
-        createdAt: toIsoString(fh.createdAt, new Date().toISOString()),
-      }))
+      .map((fh) => {
+        const budget = Number(fh.budget ?? 0);
+        const forecast = Number(fh.forecast ?? 0);
+        return {
+          id: String(fh.id),
+          organizationId: orgId,
+          projectId: String(fh.projectId),
+          currency: String(fh.currency || organization.baseCurrency),
+          budget,
+          ytdBooked: Number(fh.ytdBooked ?? 0),
+          committed: Number(fh.committed ?? 0),
+          remainingToCommit: Number(fh.remainingToCommit ?? 0),
+          forecast,
+          expectedDeviation: calculateExpectedDeviation(budget, forecast),
+          source: (String(fh.source || 'Manual') as FinancialHistoryEntry['source']),
+          changedByName: String(fh.changedByName || ''),
+          note: String(fh.note || ''),
+          createdAt: toIsoString(fh.createdAt, new Date().toISOString()),
+        };
+      })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     auditLogs: audRows
       .map((a) => ({
@@ -3264,21 +3277,25 @@ export async function getTrashedProjectDetailsFromFirestore(
   ]);
 
   const financial: ProjectFinancial | null = finSnap.exists()
-    ? {
-        id: finSnap.id,
-        organizationId: orgId,
-        projectId,
-        currency: String(finSnap.data().currency || project.currency),
-        budget: Number(finSnap.data().budget ?? 0),
-        ytdBooked: Number(finSnap.data().ytdBooked ?? 0),
-        committed: Number(finSnap.data().committed ?? 0),
-        remainingToCommit: Number(finSnap.data().remainingToCommit ?? 0),
-        manualRemainingOverride: Boolean(finSnap.data().manualRemainingOverride),
-        forecast: Number(finSnap.data().forecast ?? 0),
-        expectedDeviation: Number(finSnap.data().expectedDeviation ?? 0),
-        updatedByName: String(finSnap.data().updatedByName || ''),
-        updatedAt: toIsoString(finSnap.data().updatedAt),
-      }
+    ? (() => {
+        const budget = Number(finSnap.data().budget ?? 0);
+        const forecast = Number(finSnap.data().forecast ?? 0);
+        return {
+          id: finSnap.id,
+          organizationId: orgId,
+          projectId,
+          currency: String(finSnap.data().currency || project.currency),
+          budget,
+          ytdBooked: Number(finSnap.data().ytdBooked ?? 0),
+          committed: Number(finSnap.data().committed ?? 0),
+          remainingToCommit: Number(finSnap.data().remainingToCommit ?? 0),
+          manualRemainingOverride: Boolean(finSnap.data().manualRemainingOverride),
+          forecast,
+          expectedDeviation: calculateExpectedDeviation(budget, forecast),
+          updatedByName: String(finSnap.data().updatedByName || ''),
+          updatedAt: toIsoString(finSnap.data().updatedAt),
+        };
+      })()
     : null;
 
   const total = del.length + rsk.length + upd.length + cp.length + act.length + dec.length + fh.length + (financial ? 1 : 0);
@@ -4494,7 +4511,7 @@ export async function loadPlatformConsoleSnapshot(): Promise<PlatformConsoleSnap
   const membersByOrg: Record<string, UserAccount[]> = {};
   await Promise.all(
     organizations.map(async (org) => {
-      void ensureOrgDirectoryEntryForOrg(org);
+      void ensureOrgDirectoryEntryForOrg(org, undefined, true);
       try {
         const mSnap = await getDocs(query(collection(db, `organizations/${org.id}/members`), limit(150)));
         membersByOrg[org.id] = mSnap.docs.map((m) => mapMember(m.id, m.data() as Record<string, unknown>));

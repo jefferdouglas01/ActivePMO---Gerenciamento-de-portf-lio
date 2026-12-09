@@ -557,12 +557,12 @@ export function PlatformAdminModule({
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h2 className="text-sm font-bold text-[#0F2942] dark:text-white">
-                  {tr('Novas Organizações Aguardando Aprovação (OFFICIAL)', 'New Organizations Awaiting Approval (OFFICIAL)')}
+                  {tr('Novas Organizações Aguardando Aprovação', 'New Organizations Awaiting Approval')}
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
                   {tr(
-                    'Nenhuma organização oficial é ativada automaticamente. Aprove e designe explicitamente o perfil inicial do primeiro usuário.',
-                    'No official organization activates automatically. Approve and explicitly assign the initial user role.',
+                    'Nenhuma organização é ativada automaticamente no cadastro inicial. Aprove e designe explicitamente o perfil do primeiro usuário.',
+                    'No organization activates automatically on initial registration. Approve and explicitly assign the initial user role.',
                   )}
                 </p>
               </div>

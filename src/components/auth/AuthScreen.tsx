@@ -367,11 +367,11 @@ export function AuthScreen({
             'Account created! We sent a confirmation email. After verifying, click "I verified my email".',
           ),
         );
-      } else if (res.pendingApproval) {
+      } else {
         setInfoMsg(
           tr(
-            'Organização cadastrada e enviada para aprovação do Administrador da Plataforma.',
-            'Organization registered and submitted for Platform Administrator approval.',
+            'Cadastro enviado com sucesso! A nova organização e seu primeiro acesso foram registrados como pendentes e aguardam aprovação do Administrador da Plataforma.',
+            'Registration submitted! The new organization and initial access were registered as pending and await Platform Administrator approval.',
           ),
         );
       }
@@ -810,10 +810,15 @@ export function AuthScreen({
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     {accessStatus === 'pending_approval'
-                      ? tr(
-                          'Solicitação enviada com sucesso! Seu pedido de acesso foi encaminhado ao administrador da organização e está aguardando aprovação.',
-                          'Request sent successfully! Your access request has been forwarded to the organization administrator and is awaiting approval.',
-                        )
+                      ? pendingResolution?.orgRequests.some((r) => r.status === 'PENDING')
+                        ? tr(
+                            'Cadastro enviado com sucesso! A nova organização e seu primeiro acesso estão com status PENDENTE aguardando aprovação do Administrador da Plataforma.',
+                            'Registration submitted! Your new organization and initial access remain PENDING awaiting Platform Administrator approval.',
+                          )
+                        : tr(
+                            'Solicitação enviada com sucesso! Seu pedido de acesso foi encaminhado ao administrador da organização e está aguardando aprovação.',
+                            'Request sent successfully! Your access request has been forwarded to the organization administrator and is awaiting approval.',
+                          )
                       : pendingResolution?.reason ||
                         tr(
                           'Seu acesso ao ambiente corporativo encontra-se bloqueado no momento. Entre em contato com o administrador da organização ou da plataforma.',
@@ -1266,18 +1271,13 @@ export function AuthScreen({
                 <form onSubmit={handleRegisterOrg} className="space-y-4">
                   <div>
                     <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-white">
-                      {tr(`Nova Organização / Primeiro Acesso (${env})`, `New Organization / Setup (${env})`)}
+                      {tr('Nova Organização / Primeiro Acesso', 'New Organization / First Access')}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      {env === 'OFFICIAL'
-                        ? tr(
-                            'Solicita o provisionamento de uma nova organização em produção. A ativação e definição do perfil inicial aguardam aprovação do Administrador da Plataforma.',
-                            'Requests provisioning of a new production organization. Activation and initial role assignment require Platform Administrator approval.',
-                          )
-                        : tr(
-                            'Cria um ambiente isolado de testes no Cloud Firestore para validação completa.',
-                            'Creates an isolated test workspace in Cloud Firestore for full validation.',
-                          )}
+                      {tr(
+                        'Cadastre uma organização ainda não existente no Firestore. A organização e o acesso inicial permanecem pendentes até aprovação do Administrador da Plataforma.',
+                        'Register a new organization not yet in Firestore. Both the organization and initial user access remain pending until approved by the Platform Administrator.',
+                      )}
                     </p>
                   </div>
 
@@ -1300,6 +1300,7 @@ export function AuthScreen({
                       <input
                         type="text"
                         required
+                        minLength={2}
                         value={regOrgCode}
                         onChange={(e) => setRegOrgCode(e.target.value.toUpperCase())}
                         placeholder="Ex: EMP01"
@@ -1313,6 +1314,7 @@ export function AuthScreen({
                       <input
                         type="text"
                         required
+                        minLength={2}
                         value={regOrgName}
                         onChange={(e) => setRegOrgName(e.target.value)}
                         placeholder="Ex: Atlantic Engineering Corp."
@@ -1324,11 +1326,12 @@ export function AuthScreen({
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        {env === 'OFFICIAL' ? tr('CNPJ / ID Fiscal *', 'Tax ID *') : tr('CNPJ / ID Fiscal', 'Tax ID')}
+                        {tr('CNPJ / ID Fiscal *', 'Tax ID *')}
                       </label>
                       <input
                         type="text"
-                        required={env === 'OFFICIAL'}
+                        required
+                        minLength={4}
                         value={regTaxId}
                         onChange={(e) => setRegTaxId(e.target.value)}
                         placeholder="00.000.000/0001-00"
@@ -1337,11 +1340,12 @@ export function AuthScreen({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        {env === 'OFFICIAL' ? tr('Segmento *', 'Industry *') : tr('Segmento', 'Industry')}
+                        {tr('Segmento *', 'Industry *')}
                       </label>
                       <input
                         type="text"
-                        required={env === 'OFFICIAL'}
+                        required
+                        minLength={2}
                         value={regSegment}
                         onChange={(e) => setRegSegment(e.target.value)}
                         placeholder={tr('Indústria, Energia, TI...', 'Manufacturing, Energy, IT...')}
@@ -1350,9 +1354,10 @@ export function AuthScreen({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        {tr('Moeda Base', 'Base Currency')}
+                        {tr('Moeda Base *', 'Base Currency *')}
                       </label>
                       <select
+                        required
                         value={regCurrency}
                         onChange={(e) => setRegCurrency(e.target.value)}
                         className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
@@ -1385,11 +1390,12 @@ export function AuthScreen({
                   <div className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        {tr('Nome do Solicitante / Responsável *', 'Requester / Lead Name *')}
+                        {tr('Nome Completo do Solicitante *', 'Requester Full Name *')}
                       </label>
                       <input
                         type="text"
                         required
+                        minLength={2}
                         value={regAdminName}
                         onChange={(e) => setRegAdminName(e.target.value)}
                         placeholder={tr('Seu nome completo', 'Full name')}
@@ -1428,14 +1434,12 @@ export function AuthScreen({
                     </div>
                   )}
 
-                  {env === 'OFFICIAL' && (
-                    <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
-                      {tr(
-                        'Governança de Produção: a organização e seu acesso inicial permanecerão pendentes até revisão e aprovação do Administrador da Plataforma.',
-                        'Production Governance: the organization and your initial access remain pending until reviewed and approved by the Platform Administrator.',
-                      )}
-                    </div>
-                  )}
+                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                    {tr(
+                      'Governança de Acesso: a nova organização e seu acesso inicial permanecerão com status PENDENTE e sem acesso operacional até análise, aprovação e definição de perfil pelo Administrador da Plataforma.',
+                      'Access Governance: the new organization and your initial access remain PENDING without operational access until reviewed, approved, and assigned a role by the Platform Administrator.',
+                    )}
+                  </div>
 
                   <button
                     type="submit"
@@ -1445,9 +1449,7 @@ export function AuthScreen({
                     <Building2 className="w-4 h-4" />
                     {loading
                       ? tr('Registrando organização...', 'Registering organization...')
-                      : env === 'OFFICIAL'
-                        ? tr('Solicitar Cadastro da Organização', 'Submit Organization Registration')
-                        : tr('Criar Organização e Iniciar Assistente', 'Create Organization & Start Wizard')}
+                      : tr('Solicitar Cadastro da Organização', 'Submit Organization Registration')}
                   </button>
                 </form>
               )}

@@ -93,7 +93,7 @@ service cloud.firestore {
     }
 
     function isTestOrg(orgId) {
-      return exists(orgPath(orgId)) && get(orgPath(orgId)).data.env == 'TEST';
+      return exists(orgPath(orgId)) && get(orgPath(orgId)).data.env == 'TEST' && isOrgActive(orgId);
     }
 
     function isOrgActive(orgId) {
